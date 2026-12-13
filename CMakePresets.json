@@ -1,0 +1,127 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "cpu",
+      "inherits": "base",
+      "displayName": "CPU, release"
+    },
+    {
+      "name": "cpu-debug",
+      "inherits": "base",
+      "displayName": "CPU, debug (-O1) + ASan/UBSan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g -O1"
+      }
+    },
+    {
+      "name": "cpu-traced",
+      "inherits": "base",
+      "displayName": "CPU, release, RingTracer",
+      "cacheVariables": {
+        "PLLM_TRACE": "ON"
+      }
+    },
+    {
+      "name": "cuda",
+      "inherits": "base",
+      "displayName": "CUDA, release",
+      "cacheVariables": {
+        "PLLM_CUDA": "ON"
+      }
+    },
+    {
+      "name": "cuda-traced",
+      "inherits": "base",
+      "displayName": "CUDA, release, RingTracer",
+      "cacheVariables": {
+        "PLLM_CUDA": "ON",
+        "PLLM_TRACE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "cpu",
+      "configurePreset": "cpu"
+    },
+    {
+      "name": "cpu-debug",
+      "configurePreset": "cpu-debug"
+    },
+    {
+      "name": "cpu-traced",
+      "configurePreset": "cpu-traced"
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda"
+    },
+    {
+      "name": "cuda-traced",
+      "configurePreset": "cuda-traced"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "cpu",
+      "configurePreset": "cpu",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      }
+    },
+    {
+      "name": "cpu-debug",
+      "configurePreset": "cpu-debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      }
+    },
+    {
+      "name": "cpu-traced",
+      "configurePreset": "cpu-traced",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      }
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      }
+    },
+    {
+      "name": "cuda-traced",
+      "configurePreset": "cuda-traced",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      }
+    }
+  ]
+}

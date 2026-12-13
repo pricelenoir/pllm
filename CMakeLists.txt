@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.25)
+project(pllm VERSION 0.1.0 LANGUAGES CXX)
+
+# ---- options -----------------------------------------------------------------
+option(PLLM_CUDA  "Build the CUDA backend"                         OFF)
+option(PLLM_TRACE "Build with the RingTracer instead of NullTracer" OFF)
+option(PLLM_BUILD_TESTS "Build unit and golden tests (GoogleTest)" ON)
+
+set(CMAKE_CXX_STANDARD 23)  # host code; .cu files stay C++20 below (nvcc 12.x max)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(PLLM_CUDA)
+  # UNTESTED: the CUDA path has never been built by nvcc or run on a GPU.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 89)  # RTX 4090 (Ada). H100: -DCMAKE_CUDA_ARCHITECTURES=90
+  endif()
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 20)  # headers included by backend.cu must stay C++20 (scripts/check_cuda.sh)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  find_package(CUDAToolkit REQUIRED)
+endif()
+
+find_package(Threads REQUIRED)
+
+# ---- warnings ----------------------------------------------------------------
+add_library(pllm_warnings INTERFACE)
+target_compile_options(pllm_warnings INTERFACE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion>
+  # Designated initializers like {.weights = kInt8} leave the other fields at their defaults on purpose; clang 18
+  # (Ubuntu 24.04) still warns about that, newer clangs don't.
+  $<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-field-initializers>
+  # The dot-product loop pins its vectorization with a pragma; in release, a failure to honor it warns
+  # (a guard against silently losing SIMD). Debug builds (-O1) don't run the vectorizer, so silence it there.
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-Wno-pass-failed>)
+
+# ---- engine library ----------------------------------------------------------
+add_library(pllm_engine STATIC
+  src/core/json.cpp
+  src/core/safetensors.cpp
+  src/core/config.cpp
+  src/core/thread_pool.cpp
+  src/kernels/cpu/kernels.cpp
+  src/model/qwen3.cpp
+  src/perf/roofline.cpp
+  src/runtime/tokenizer.cpp
+  src/runtime/sampler.cpp
+  src/runtime/trace_events.cpp
+  src/trace/chrome_json.cpp
+)
+if(PLLM_CUDA)
+  target_sources(pllm_engine PRIVATE src/kernels/cuda/backend.cu)
+  target_link_libraries(pllm_engine PUBLIC CUDA::cudart)
+endif()
+target_include_directories(pllm_engine PUBLIC src)
+target_link_libraries(pllm_engine PUBLIC Threads::Threads PRIVATE pllm_warnings)
+target_compile_definitions(pllm_engine PUBLIC
+  PLLM_TRACE=$<BOOL:${PLLM_TRACE}>
+  PLLM_CUDA=$<BOOL:${PLLM_CUDA}>)
+
+# ---- CLI ---------------------------------------------------------------------
+add_executable(pllm tools/pllm_main.cpp)
+target_link_libraries(pllm PRIVATE pllm_engine pllm_warnings)
+
+# ---- benchmarks --------------------------------------------------------------
+add_executable(matmul_bench bench/matmul_bench.cpp)
+target_link_libraries(matmul_bench PRIVATE pllm_engine pllm_warnings)
+add_executable(attention_bench bench/attention_bench.cpp)
+target_link_libraries(attention_bench PRIVATE pllm_engine pllm_warnings)
+
+# ---- tests -------------------------------------------------------------------
+if(PLLM_BUILD_TESTS)
+  enable_testing()
+  include(FetchContent)
+  FetchContent_Declare(googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+  include(GoogleTest)
+
+  # pllm_test(<name> [SERIAL] <sources...>). SERIAL is for tests that load the 2.4 GB model.
+  function(pllm_test name)
+    cmake_parse_arguments(T "SERIAL" "" "" ${ARGN})
+    add_executable(${name} ${T_UNPARSED_ARGUMENTS})
+    target_link_libraries(${name} PRIVATE pllm_engine pllm_warnings GTest::gtest_main)
+    target_include_directories(${name} PRIVATE tests)
+    target_compile_definitions(${name} PRIVATE PLLM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    gtest_discover_tests(${name} DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 900 RUN_SERIAL ${T_SERIAL})
+  endfunction()
+
+  set(cuda_unit_tests "")
+  set(cuda_golden_tests "")
+  if(PLLM_CUDA)
+    set(cuda_unit_tests tests/unit/test_cuda_ops.cpp)
+    set(cuda_golden_tests tests/golden/test_cuda_golden.cpp)
+  endif()
+  pllm_test(unit_tests
+    ${cuda_unit_tests}
+    tests/unit/test_json.cpp
+    tests/unit/test_config.cpp
+    tests/unit/test_safetensors.cpp
+    tests/unit/test_thread_pool.cpp
+    tests/unit/test_kernels.cpp
+    tests/unit/test_kv_cache.cpp
+    tests/unit/test_pretokenize.cpp
+    tests/unit/test_eval.cpp
+    tests/unit/test_sampler.cpp
+    tests/unit/test_roofline.cpp
+    tests/unit/test_trace.cpp)
+  pllm_test(golden_tests SERIAL
+    ${cuda_golden_tests}
+    tests/golden/test_qwen3_golden.cpp
+    tests/golden/test_tokenizer.cpp
+    tests/golden/test_engine.cpp
+    tests/golden/test_determinism.cpp
+    tests/golden/test_tiny_untied.cpp)
+endif()

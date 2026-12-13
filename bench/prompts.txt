@@ -1,0 +1,16 @@
+The history of computing began with
+Explain why the sky is blue to a ten-year-old.
+Write a short poem about a lighthouse in a storm.
+What are the main differences between TCP and UDP? Answer in a few sentences, with one example of when each is the better choice.
+Translate into French: The train leaves at seven, so we should eat dinner early.
+List five prime numbers greater than one hundred.
+A farmer has seventeen sheep and all but nine run away. How many are left? Think it through step by step before answering.
+Summarize the plot of a heist story where the thieves are all retired librarians who want to return a stolen book to the library it came from.
+def fibonacci(n):
+The capital of Australia is
+Give three tips for writing clear technical documentation.
+In one paragraph, describe how a refrigerator moves heat from inside to outside.
+Once upon a time, in a city where it never stopped raining,
+Why do compilers use an intermediate representation instead of translating source code straight to machine code?
+Name the planets of the solar system in order from the sun.
+Write a limerick about a cat who learned to program in C.

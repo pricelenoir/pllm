@@ -1,0 +1,659 @@
+{
+ "cases": [
+  {
+   "text": "",
+   "ids": [],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "Hello, world!",
+   "ids": [
+    9707,
+    11,
+    1879,
+    0
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "The quick brown fox jumps over the lazy dog.",
+   "ids": [
+    785,
+    3974,
+    13876,
+    38835,
+    34208,
+    916,
+    279,
+    15678,
+    5562,
+    13
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "hello",
+   "ids": [
+    14990
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": " hello",
+   "ids": [
+    23811
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "  leading spaces",
+   "ids": [
+    220,
+    6388,
+    12621
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "trailing spaces   ",
+   "ids": [
+    376,
+    14277,
+    12621,
+    262
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "multiple    spaces   between words",
+   "ids": [
+    35673,
+    262,
+    12621,
+    256,
+    1948,
+    4244
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "tabs\tand\t\ttabs",
+   "ids": [
+    30993,
+    52477,
+    197,
+    3244,
+    3435
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "new\nlines\n\n\nmany",
+   "ids": [
+    931,
+    198,
+    7969,
+    1406,
+    34576
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "\r\nwindows line endings\r\n",
+   "ids": [
+    319,
+    27077,
+    1555,
+    76597,
+    319
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "   \n  \n   indented\n",
+   "ids": [
+    5872,
+    2303,
+    256,
+    1257,
+    15864,
+    198
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "end with space ",
+   "ids": [
+    408,
+    448,
+    3550,
+    220
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "I'm don't we'll they've she'd you're it's",
+   "ids": [
+    40,
+    2776,
+    1513,
+    944,
+    582,
+    3278,
+    807,
+    3003,
+    1340,
+    4172,
+    498,
+    2299,
+    432,
+    594
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "I'M DON'T WE'LL THEY'VE SHE'D YOU'RE IT'S",
+   "ids": [
+    40,
+    27603,
+    44273,
+    17323,
+    19677,
+    6,
+    4086,
+    62493,
+    6,
+    4491,
+    53595,
+    27705,
+    14985,
+    94153,
+    8700,
+    13272
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "'s 'tis o'clock rock'n'roll",
+   "ids": [
+    594,
+    364,
+    83,
+    285,
+    297,
+    62410,
+    6946,
+    43786,
+    6,
+    1100
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "1234567890 3.14159 1,000,000 -42 1e10 0x1F",
+   "ids": [
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    15,
+    220,
+    18,
+    13,
+    16,
+    19,
+    16,
+    20,
+    24,
+    220,
+    16,
+    11,
+    15,
+    15,
+    15,
+    11,
+    15,
+    15,
+    15,
+    481,
+    19,
+    17,
+    220,
+    16,
+    68,
+    16,
+    15,
+    220,
+    15,
+    87,
+    16,
+    37
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "!!!??? ... --- ((( ))) {}[]<>@#$%^&*~`|\\/",
+   "ids": [
+    12069,
+    33015,
+    2503,
+    12448,
+    11600,
+    98952,
+    4687,
+    1294,
+    21122,
+    31,
+    48077,
+    45899,
+    5,
+    9,
+    93,
+    63,
+    91,
+    4739
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "def foo(x):\n    return x * 2\n",
+   "ids": [
+    750,
+    15229,
+    2075,
+    982,
+    262,
+    470,
+    856,
+    353,
+    220,
+    17,
+    198
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "int main() { return 0; }",
+   "ids": [
+    396,
+    1887,
+    368,
+    314,
+    470,
+    220,
+    15,
+    26,
+    335
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "for (int i = 0; i < n; ++i) {\n\tsum += a[i];\n}",
+   "ids": [
+    1958,
+    320,
+    396,
+    600,
+    284,
+    220,
+    15,
+    26,
+    600,
+    366,
+    308,
+    26,
+    3443,
+    72,
+    8,
+    341,
+    31479,
+    1421,
+    264,
+    989,
+    935,
+    92
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "你好，世界！这是一个测试。",
+   "ids": [
+    108386,
+    3837,
+    99489,
+    6313,
+    105464,
+    81705,
+    1773
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "こんにちは世界、カタカナ",
+   "ids": [
+    89015,
+    99489,
+    5373,
+    70393,
+    46207,
+    70393,
+    95352
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "안녕하세요 세계",
+   "ids": [
+    126246,
+    144370,
+    91145,
+    133196
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "Hello 😀👍🏽 🇺🇸 family 👨‍👩‍👧 ok",
+   "ids": [
+    9707,
+    90316,
+    144349,
+    145375,
+    11162,
+    229,
+    118,
+    145383,
+    2997,
+    61804,
+    101,
+    378,
+    235,
+    145233,
+    378,
+    235,
+    145665,
+    5394
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "café naïve résumé Ångström",
+   "ids": [
+    924,
+    58858,
+    94880,
+    586,
+    9333,
+    1242,
+    963,
+    79252,
+    968,
+    495,
+    85584
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "Привет мир! Ελληνικά",
+   "ids": [
+    53645,
+    26991,
+    8178,
+    137144,
+    0,
+    7851,
+    243,
+    33486,
+    33486,
+    41424,
+    33269,
+    29762,
+    67337,
+    74134
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "مرحبا بالعالم",
+   "ids": [
+    124122,
+    29825,
+    124671,
+    124476,
+    129634
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "नमस्ते दुनिया",
+   "ids": [
+    60096,
+    87244,
+    78368,
+    30484,
+    97,
+    34370,
+    14925,
+    99,
+    72653,
+    60096,
+    42311,
+    107,
+    23868
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "٣٤٥ ①②③ ½ Ⅻ",
+   "ids": [
+    149,
+    96,
+    149,
+    97,
+    149,
+    98,
+    220,
+    48312,
+    254,
+    48312,
+    94,
+    48312,
+    95,
+    220,
+    26062,
+    220,
+    70467,
+    104
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": " nbsp　ideographic thin",
+   "ids": [
+    4102,
+    5674,
+    22441,
+    94007,
+    378,
+    231,
+    63671
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "supercalifragilisticexpialidocious",
+   "ids": [
+    12776,
+    2962,
+    278,
+    333,
+    4101,
+    321,
+    4532,
+    4580,
+    530,
+    307,
+    77187
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "https://example.com/path?q=1&r=two#frag",
+   "ids": [
+    2428,
+    1110,
+    8687,
+    905,
+    50976,
+    43782,
+    28,
+    16,
+    60617,
+    28,
+    19789,
+    2,
+    33198
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "<|im_start|>user\nhi there<|im_end|>\n<|im_start|>assistant\n",
+   "ids": [
+    151644,
+    872,
+    198,
+    6023,
+    1052,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "<think>\n\n</think>\n\nanswer",
+   "ids": [
+    151667,
+    271,
+    151668,
+    271,
+    9217
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "<|endoftext|>",
+   "ids": [
+    151643
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "a<|im_end|>b",
+   "ids": [
+    64,
+    151645,
+    65
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "é decomposed accent",
+   "ids": [
+    963,
+    28502,
+    3865,
+    29100
+   ],
+   "nfc_sensitive": true
+  },
+  {
+   "text": "Ａｂｃ fullwidth",
+   "ids": [
+    133054,
+    144454,
+    144196,
+    2480,
+    3098
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "ids": [
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    44102,
+    18516
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "mixed123numbers456and789letters",
+   "ids": [
+    56685,
+    16,
+    17,
+    18,
+    37378,
+    19,
+    20,
+    21,
+    437,
+    22,
+    23,
+    24,
+    21053
+   ],
+   "nfc_sensitive": false
+  },
+  {
+   "text": "  \t  \n",
+   "ids": [
+    19271,
+    2303
+   ],
+   "nfc_sensitive": false
+  }
+ ]
+}

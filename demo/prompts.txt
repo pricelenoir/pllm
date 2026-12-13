@@ -1,0 +1,12 @@
+Explain what a KV cache is in two sentences.
+Write a haiku about GPUs.
+What is the capital of Australia, and why isn't it Sydney?
+Give three tips for writing fast C++ code.
+Describe the water cycle to a five-year-old.
+What does a compiler do? Answer briefly.
+Name four planets and one fact about each.
+Write a limerick about a cat who learns to code.
+Why is the sky blue? One paragraph.
+List the steps to make a cup of tea.
+What is the difference between a process and a thread?
+Summarize the plot of Romeo and Juliet in three sentences.

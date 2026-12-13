@@ -1,0 +1,14 @@
+# build output
+build/
+compile_commands.json
+
+# downloads and generated files
+.cache/
+.venv/
+__pycache__/
+models/
+*.safetensors
+tests/golden/data/
+traces/
+
+.DS_Store
