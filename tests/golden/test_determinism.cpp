@@ -23,6 +23,11 @@ TEST(Determinism, UnderLoadInt4) {
   golden::check_deterministic_under_load(test::cpu_model<WeightFormat::kInt4>());
 }
 
+TEST(Determinism, UnderLoadLongPrompt) {
+  PLLM_REQUIRE_MODEL();
+  golden::check_deterministic_under_load(test::cpu_model(), KvFormat::kFp32, 400);
+}
+
 // bf16 K/V: rounding happens per value when a token is stored, so it can't depend on the batch either.
 TEST(Determinism, UnderLoadBf16Kv) {
   PLLM_REQUIRE_MODEL();

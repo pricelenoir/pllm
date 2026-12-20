@@ -22,6 +22,7 @@ Calibration text: WikiText-2 train (evaluation uses the test split, so nothing l
 
 Usage:
   .venv/bin/python scripts/awq_calibrate.py [--group 32] [--out models/awq/qwen3-0.6b-int4-g32.safetensors]
+      [--model models/Qwen3-8B --device cuda --dtype bfloat16]   # 8B on a 24 GB GPU
       [--eval]   # also score fake-quantized models on 8 test windows (KL vs bf16), with and without AWQ
 """
 import argparse
@@ -50,15 +51,21 @@ def rtn16(w, group):  # 16-level round-to-nearest, the grid search's fast stand-
     return ((g / s).round().clamp(-8, 7) * s).reshape(rows, k)
 
 
-def best_scale(w, x, group):
-    """w: [out, in] fp32, x: [tokens, in] calibration activations. Returns (s [in], alpha, loss ratio vs alpha=0)."""
-    ref = x @ w.T
+def best_scale(weights, x, group):
+    """weights: [out, in] matrices that read the same input, x: [tokens, in] calibration activations.
+    Returns (s [in], alpha, loss ratio vs alpha=0)."""
+    device = weights[0].device
+    x = x.to(device, torch.float32)
+    slices = [c for w in weights for c in w.split(8192)]  # in fp32 a slice at a time: an 8B model's lm_head is 2.5 GB
     mean_abs = x.abs().mean(0).clamp_min(1e-8)
     best, losses = None, []
     for a in ALPHAS:
         s = mean_abs.pow(float(a))
         s = s / (s.max() * s.min()).sqrt()  # center the scales around 1 (llm-awq does the same)
-        loss = float(((x / s) @ rtn16(w * s, group).T - ref).pow(2).mean())
+        loss = 0.0  # summed over the outputs: the mean's order is the same
+        for c in slices:
+            w = c.float()
+            loss += float(((x / s) @ rtn16(w * s, group).T - x @ w.T).pow(2).sum())
         losses.append(loss)
         if best is None or loss < best[1]:
             best = (s, loss, float(a))
@@ -94,16 +101,18 @@ def main():
     ap.add_argument("--group", type=int, default=32)
     ap.add_argument("--out", default=None)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--dtype", default="float32")
     ap.add_argument("--eval", action="store_true")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     torch.manual_seed(0)
-    out = a.out or f"models/awq/qwen3-0.6b-int4-g{a.group}.safetensors"
+    out = a.out or f"models/awq/{os.path.basename(a.model).lower()}-int4-g{a.group}.safetensors"
 
     tok = AutoTokenizer.from_pretrained(a.model)
     with open(a.calib, encoding="utf-8") as f:
         ids = tok(f.read(1 << 22), add_special_tokens=False).input_ids[: a.calib_tokens]  # first ~4 MB is plenty
-    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32).eval()
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=getattr(torch, a.dtype)).eval().to(a.device)
     model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())  # untie (pllm: separate copy)
 
     # Record each matrix group's input: running mean|x| over all tokens, plus a random sample of rows for the search.
@@ -112,7 +121,7 @@ def main():
     def hook(name):
         def f(_m, inputs):
             x = inputs[0].reshape(-1, inputs[0].shape[-1]).detach()
-            sites.setdefault(name, []).append(x)
+            sites.setdefault(name, []).append(x[sel].cpu())  # only this window's sampled rows, to bound the memory
         return f
     hooks = []
     for l, layer in enumerate(model.model.layers):
@@ -122,11 +131,8 @@ def main():
     hooks.append(model.lm_head.register_forward_pre_hook(hook("lm_head")))
     with torch.no_grad():
         for w in range(len(ids) // 512):
-            model(torch.tensor(ids[w * 512:(w + 1) * 512]).unsqueeze(0))
-            for name in sites:  # keep memory bounded: only the sampled rows of this window
-                xs = sites[name][-1]
-                sel = keep[(keep >= w * 512) & (keep < (w + 1) * 512)] - w * 512
-                sites[name][-1] = xs[sel]
+            sel = (keep[(keep >= w * 512) & (keep < (w + 1) * 512)] - w * 512).to(a.device)
+            model(torch.tensor(ids[w * 512:(w + 1) * 512], device=a.device).unsqueeze(0))
     for h in hooks:
         h.remove()
 
@@ -134,17 +140,17 @@ def main():
     with torch.no_grad():
         for l, layer in enumerate(model.model.layers):
             groups = {
-                f"model.layers.{l}.attn": torch.cat([layer.self_attn.q_proj.weight, layer.self_attn.k_proj.weight,
-                                                     layer.self_attn.v_proj.weight]),
-                f"model.layers.{l}.mlp": torch.cat([layer.mlp.gate_proj.weight, layer.mlp.up_proj.weight]),
-                f"model.layers.{l}.down": layer.mlp.down_proj.weight,
+                f"model.layers.{l}.attn": [layer.self_attn.q_proj.weight, layer.self_attn.k_proj.weight,
+                                           layer.self_attn.v_proj.weight],
+                f"model.layers.{l}.mlp": [layer.mlp.gate_proj.weight, layer.mlp.up_proj.weight],
+                f"model.layers.{l}.down": [layer.mlp.down_proj.weight],
             }
             for name, w in groups.items():
                 s, alpha, ratio = best_scale(w, torch.cat(sites[name]), a.group)
-                scales[f"{name}.awq_scale"] = s.float().contiguous()
+                scales[f"{name}.awq_scale"] = s.float().cpu().contiguous()
                 report.append((name, alpha, ratio))
-        s, alpha, ratio = best_scale(model.lm_head.weight, torch.cat(sites["lm_head"])[:256], a.group)
-        scales["lm_head.awq_scale"] = s.float().contiguous()
+        s, alpha, ratio = best_scale([model.lm_head.weight], torch.cat(sites["lm_head"])[:256], a.group)
+        scales["lm_head.awq_scale"] = s.float().cpu().contiguous()
         report.append(("lm_head", alpha, ratio))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     save_file(scales, out, metadata={"group": str(a.group), "alphas": "0:1:0.05", "calib_tokens": str(len(ids))})

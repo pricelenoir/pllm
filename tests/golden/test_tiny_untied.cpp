@@ -44,8 +44,8 @@ TEST_P(TinyUntiedCase, GreedyMatchesHF) {
 }
 INSTANTIATE_TEST_SUITE_P(Cases, TinyUntiedCase, ::testing::Values("tiny/basic", "tiny/chat", "tiny/sys_a"));
 
-// int8 quantizes the untied lm_head from lm_head.weight (not from the embedding, as a tied model would). Bounds are
-// ~2x the measured values (worst hidden 0.038, logits 0.59, teacher-forced 15 and 16 of 16).
+// int8 quantizes the untied lm_head from lm_head.weight (not from the embedding, as a tied model would). The
+// bounds leave about 2x headroom.
 TEST(TinyUntied, Int8CloseToHF) {
   PLLM_REQUIRE_TINY();
   for (const char* c : {"tiny/basic", "tiny/chat"}) {

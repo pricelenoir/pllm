@@ -66,15 +66,18 @@ struct Result {
   }
 };
 
+constexpr int kEvalChunk = 64;  // tokens per forward pass here, on every backend
+
 // Runs `tokens` in non-overlapping windows of `ctx` tokens, each from an empty KV cache, and scores the second half
 // of every window (each scored token has >= ctx/2 tokens of context; llama.cpp's convention). If `ref` is non-null,
 // it runs every chunk too and the KL divergence of `model` from it is measured. ctx must be a multiple of
-// 2 * kMaxChunk, so the scored half starts on a chunk boundary and the unscored chunks skip the lm_head entirely.
+// 2 * kEvalChunk, so the scored half starts on a chunk boundary and the unscored chunks skip the lm_head entirely.
 // `kv` is the test model's KV format; the reference always keeps fp32 K/V.
 template <class B>
 Result evaluate(Qwen3<B>& model, Qwen3<B>* ref, const std::vector<int>& tokens, int ctx, int windows,
                 KvFormat kv = KvFormat::kFp32) {
-  constexpr int C = Qwen3<B>::kMaxChunk;
+  constexpr int C = kEvalChunk;
+  static_assert(C <= Qwen3<B>::kMaxChunk);
   const int V = model.config().vocab;
   auto cache = model.make_cache(ctx, 16, kv);
   auto ref_cache = ref ? ref->make_cache(ctx) : model.make_cache(C);  // unused without a reference

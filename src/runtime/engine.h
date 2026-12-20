@@ -1,6 +1,7 @@
 // The serving loop: continuous batching over a paged KV cache with a prefix cache.
 // Each step() is one forward pass that carries one token for every decoding request plus chunks of prompts that
-// fill the rest of a 64-token budget, so the weights (the cost of a step) are read once for the whole batch.
+// fill the rest of a budget (kMaxChunk: 64 tokens on the CPU, 256 on a GPU), so the weights (the cost of a step) are read
+// once for the whole batch.
 // Traced builds emit a handful of events per step, which make up the profile you open in Perfetto.
 #pragma once
 #include <algorithm>
@@ -59,7 +60,7 @@ class Engine {
 
   Engine(Model& model, Tracer& tracer, EngineOptions opt = {})
       : model_(model), tracer_(tracer), opt_(opt), cache_(model.make_cache(opt.kv_tokens, opt.page_size, opt.kv)),
-        logits_(size_t(Model::kMaxChunk) * size_t(model.config().vocab)) {}
+        logits_(size_t(Model::kMaxChunk) * size_t(model.config().vocab)), top_(size_t(Model::kMaxChunk)) {}
 
   // Queues a request and returns its id. Nothing runs until step()/run().
   int submit(std::vector<int> prompt, const GenerateOptions& opt) {
@@ -127,6 +128,7 @@ class Engine {
   EngineOptions opt_;
   KvCache<Backend> cache_;
   std::vector<float> logits_;                      // host [kMaxChunk, vocab]
+  std::vector<int> top_;                           // host [kMaxChunk]: most likely token of each logits row
   std::deque<std::unique_ptr<Request>> waiting_;   // FCFS; preempted requests go back to the front
   std::vector<std::unique_ptr<Request>> running_;  // in submit order: oldest first, newest = preemption victim
   std::vector<Chunk> chunks_;                      // this step's batch ...
@@ -181,7 +183,8 @@ bool Engine<B, T>::step(OnToken&& on_token) {
   // newer requests preempted before it, so they come back in submit order. "Newest = back()" depends on this.
   assert(std::ranges::is_sorted(running_, {}, [](const std::unique_ptr<Request>& q) { return q->id; }));
 
-  // 3. One forward pass over the whole batch.
+  // 3. One forward pass over the whole batch. If every request in it is greedy, the backend picks the tokens.
+  const bool greedy = std::ranges::all_of(owners_, [](const Request* r) { return r->opt.sampling.temperature <= 0; });
   if (!chunks_.empty()) {
     int n_tok = 0, n_dec = 0;
     for (size_t c = 0; c < chunks_.size(); ++c) {
@@ -190,15 +193,17 @@ bool Engine<B, T>::step(OnToken&& on_token) {
     }
     const uint32_t kind = n_dec == int(chunks_.size()) ? kDecode : n_dec == 0 ? kPrefill : kMixed;
     const int count = int(chunks_.size());
+    float* logits = greedy && !B::kHostMemory ? nullptr : logits_.data();
+    int* top = greedy ? top_.data() : nullptr;
     if constexpr (T::kEnabled) {
       const StepPayload p{uint32_t(counters_.steps), kind, uint32_t(n_tok), uint32_t(count)};
       tracer_.emit(kStepBegin, p);
       TraceObserver<T> obs{tracer_};
-      model_.forward(chunks_.data(), count, cache_, logits_.data(), obs);
+      model_.forward(chunks_.data(), count, cache_, logits, obs, top);
       tracer_.emit(kStepEnd, p);
     } else {
       NullObserver obs;
-      model_.forward(chunks_.data(), count, cache_, logits_.data(), obs);
+      model_.forward(chunks_.data(), count, cache_, logits, obs, top);
     }
     counters_.max_seqs_per_step = std::max(counters_.max_seqs_per_step, count);
     counters_.mixed_steps += kind == kMixed;
@@ -216,7 +221,8 @@ bool Engine<B, T>::step(OnToken&& on_token) {
   for (size_t c = 0; c < chunks_.size(); ++c) {
     if (!chunks_[c].want_logits) continue;
     Request* r = owners_[c];
-    const int tok = r->sampler.sample(logits_.data() + size_t(row++) * size_t(V), V);
+    const int tok = greedy ? top_[size_t(row)] : r->sampler.sample(logits_.data() + size_t(row) * size_t(V), V);
+    ++row;
     r->tokens.push_back(tok);
     if (r->generated++ == 0) r->t_first = clock::now();
     if constexpr (T::kEnabled) tracer_.emit(kToken, TokenPayload{uint32_t(counters_.steps), tok, uint32_t(r->id), 0});

@@ -12,7 +12,9 @@
 #include <optional>
 #include <fstream>
 #include <print>
+#include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 #include "core/json.h"  // read_file
@@ -43,13 +45,18 @@ struct ModelOptions {
   std::string model = "models/Qwen3-0.6B";
   pllm::WeightFormat weights = pllm::WeightFormat::kBf16;
   std::optional<pllm::WeightFormat> lm_head;  // --lm-head (default: same as --weights)
-  pllm::KvFormat kv = pllm::KvFormat::kFp32;
+  std::optional<pllm::KvFormat> kv;  // --kv (default: default_kv)
 
   std::string weights_name() const {
     const std::string name(pllm::format_name(weights));
     return lm_head && *lm_head != weights ? std::format("{} (lm_head {})", name, pllm::format_name(*lm_head)) : name;
   }
 };
+
+// On a GPU, bf16 K/V is faster and takes half the memory. The CPU computes in fp32 and keeps every bit.
+pllm::KvFormat default_kv(std::string_view backend) {
+  return backend == "cuda" ? pllm::KvFormat::kBf16 : pllm::KvFormat::kFp32;
+}
 
 constexpr int kMaxCtx = 1 << 20;  // --ctx: already 240 GB of fp32 K/V for Qwen3-0.6B
 
@@ -59,6 +66,7 @@ struct Args : ModelOptions {
   double bw = 0, tflops = 0;  // overrides for --hw
   std::string awq;       // --awq FILE
   int max_tokens = 128, threads = 0, ctx = 2048, requests = 0, stagger = 0;
+  double rate = 0;       // --rate
   int max_running = 16, only = -1;  // --max-running (vLLM's max_num_seqs), --only I
   float temperature = 0.0f, top_p = 1.0f;
   unsigned long long seed = 0;
@@ -67,12 +75,13 @@ struct Args : ModelOptions {
 
 void usage() {
   std::print(stderr, R"(usage: pllm run (--prompt TEXT | --prompts FILE) [options]
-       pllm ppl --tokens FILE.i32 [--ctx 512] [--windows 32] [--weights bf16|int8|int4] [--lm-head bf16|int8|int4] [--awq FILE] [--kv fp32|bf16] [--threads N] [--model DIR] [--backend cpu|cuda]
+       pllm ppl --tokens FILE.i32 [--ctx 512] [--windows 32] [--weights bf16|int8|int4] [--lm-head bf16|int8|int4] [--awq FILE] [--kv fp32|bf16] [--threads N] [--model DIR] [--backend cpu|cuda] [--ref 0|1]
        pllm roofline [--model DIR] --hw NAME [--batch B] [--context L] [--prefill T] [--weights bf16|int8|int4] [--lm-head bf16|int8|int4] [--kv fp32|bf16|fp8]
 
   --prompts FILE      one prompt per line; each becomes a request
   --requests N        number of requests (default: 1, or one per line of --prompts; cycles through prompts)
   --stagger STEPS     submit the next request every STEPS engine steps (default 0: all at once)
+  --rate R            requests arrive at random times instead, R per second on average (the same times in every run)
   --max-running N=16  requests in flight at once (like vLLM's max_num_seqs); the rest wait
   --only I            run only request I of the job, with the prompt and seed it gets in a full run
   --out FILE.jsonl    write each request's generated token ids: {{"request": i, "prompt_tokens": n, "tokens": [...]}}
@@ -87,10 +96,10 @@ void usage() {
   --weights F         weight format: bf16 | int8 | int4 (quantized at load: int8 in groups of 64, int4 in groups of 32)
   --lm-head F         the lm_head's own format (default: same as --weights)
   --awq FILE          AWQ scales for quantized weights (scripts/awq_calibrate.py)
-  --kv fp32|bf16      how the KV cache stores K and V (default fp32; bf16 halves its memory; CPU only)
+  --kv fp32|bf16      how the KV cache stores K and V (default: bf16 on cuda, fp32 on cpu)
   --hw NAME           report decode speed as a % of the hardware limit, its roofline (m1-pro, rtx4090, h100-sxm,
                       a100-sxm; --bw GB/s / --tflops T override the preset, e.g. with a measured bandwidth)
-  --backend cpu|cuda  (cuda: cuda preset only, UNTESTED)
+  --backend cpu|cuda  (cuda: cuda preset only)
   --model DIR=models/Qwen3-0.6B
 )");
 }
@@ -148,6 +157,7 @@ bool parse(int argc, char** argv, Args& a) {
     else if (k == "--ctx") ok = number(v, a.ctx);
     else if (k == "--requests") ok = number(v, a.requests);
     else if (k == "--stagger") ok = number(v, a.stagger);
+    else if (k == "--rate") ok = number(v, a.rate) && a.rate > 0;
     else if (k == "--max-running") ok = number(v, a.max_running);
     else if (k == "--only") ok = number(v, a.only) && a.only >= 0;
     else if (k == "--out") a.out_path = v;
@@ -165,6 +175,7 @@ bool parse(int argc, char** argv, Args& a) {
   if (a.ctx < 1 || a.max_tokens < 1 || a.requests < 0 || a.stagger < 0 || a.max_running < 1)
     return std::println(stderr, "pllm: --ctx, --max-tokens and --max-running must be at least 1, "
                                 "--requests and --stagger at least 0"), false;
+  if (a.rate > 0 && a.stagger > 0) return std::println(stderr, "pllm: --rate and --stagger exclude each other"), false;
   if (a.prompt.empty() == a.prompts_file.empty())
     return std::println(stderr, "pllm: need either --prompt TEXT or --prompts FILE"), false;
   return true;
@@ -194,7 +205,7 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
   }
   const double load_s = std::chrono::duration<double>(clock_type::now() - t0).count();
   pllm::Engine<Backend, Tracer> engine(
-      *model, tracer, {.kv_tokens = a.ctx, .max_running = a.max_running, .prefix_cache = a.prefix_cache, .kv = a.kv});
+      *model, tracer, {.kv_tokens = a.ctx, .max_running = a.max_running, .prefix_cache = a.prefix_cache, .kv = *a.kv});
   std::FILE* out = nullptr;  // --out: opened before the work, so a bad path doesn't waste the run
   if (!a.out_path.empty() && !(out = std::fopen(a.out_path.c_str(), "w")))
     return std::println(stderr, "pllm: can't write {}", a.out_path), 1;
@@ -204,7 +215,8 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
     std::fflush(stdout);
   }
 
-  // Submit requests (all at once, or one every --stagger steps) and step the engine until everything finishes.
+  // Submit requests (all at once, one every --stagger steps, or at --rate's times) and step the engine until everything
+  // finishes.
   // --only I submits just request I, with the prompt and seed it would get in the full job.
   std::vector<int> ids, index;  // engine id and job index of each submitted request
   const int submit_n = a.only >= 0 ? 1 : job.requests;
@@ -217,18 +229,28 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
     }
     return !g_interrupted.load();
   };
+  std::vector<double> arrival(size_t(submit_n), 0.0), late;  // seconds since t1; late: how long after it a request was submitted
+  if (a.rate > 0) {  // independent users: exponential gaps
+    std::mt19937_64 rng(0);
+    std::exponential_distribution<double> gap(a.rate);
+    for (double t = 0; double& at : arrival) at = t += gap(rng);
+  }
   auto t1 = clock_type::now();
+  auto elapsed = [&] { return std::chrono::duration<double>(clock_type::now() - t1).count(); };
   for (int step = 0; !g_interrupted; ++step) {
-    while (int(ids.size()) < submit_n && (a.stagger == 0 || step >= int(ids.size()) * a.stagger)) {
+    while (int(ids.size()) < submit_n && step >= int(ids.size()) * a.stagger && elapsed() >= arrival[ids.size()]) {
+      late.push_back(a.rate > 0 ? elapsed() - arrival[ids.size()] : 0);
       const int i = a.only >= 0 ? a.only : int(ids.size());
       pllm::GenerateOptions o = job.opt;
       o.sampling.seed = job.opt.sampling.seed + uint64_t(i);
       ids.push_back(engine.submit(job.prompts[size_t(i) % job.prompts.size()], o));
       index.push_back(i);
     }
-    if (!engine.step(on_token) && int(ids.size()) == submit_n) break;
+    if (engine.step(on_token)) continue;
+    if (int(ids.size()) == submit_n) break;
+    if (a.rate > 0) std::this_thread::sleep_for(std::chrono::duration<double>(arrival[ids.size()] - elapsed()));
   }
-  const double wall = std::chrono::duration<double>(clock_type::now() - t1).count();
+  const double wall = elapsed();
   if (stream_text) std::println("");
   else if (!a.quiet)  // several requests: their tokens interleave, so print each answer whole
     for (size_t r = 0; r < ids.size(); ++r) {
@@ -253,7 +275,7 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
   }
 
   int total = 0, served = 0, truncated = 0;
-  double ttft = 0;
+  std::vector<double> ttft, per_token;  // per request: seconds to the first token, then per token
   pllm::GenerateStats first;
   std::string notes;  // what went wrong, printed after the summary
   int rc = 0;
@@ -276,7 +298,8 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
     if (r == 0) first = st;
     ++served;
     total += st.generated;
-    ttft += st.prefill_s;
+    ttft.push_back(late[r] + st.prefill_s);
+    if (st.generated > 1) per_token.push_back(st.decode_s / (st.generated - 1));
   }
   if (truncated)
     notes += std::format("pllm: {} of {} answers were cut short: prompt + answer filled the KV pool's {} tokens (raise --ctx)\n",
@@ -284,7 +307,6 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
   if (out_failed) notes += std::format("pllm: writing {} failed\n", a.out_path), rc = 1;
   if (g_interrupted) notes += "pllm: interrupted, results are incomplete\n", rc = 130;  // 128 + SIGINT, like a shell
   if (served == 0) return std::print(stderr, "{}", notes), rc;
-  ttft /= served;
   const auto& k = engine.counters();
   const std::string reuse = a.prefix_cache ? std::format(" | prefix cache: {} tokens reused, hit rate {:.0f}%",
                                                          k.cached_tokens, 100 * k.hit_rate()) : "";
@@ -303,7 +325,7 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
       pllm::perf::Workload w{.batch = 1, .context = first.prompt_tokens + first.generated / 2};
       w.weights = model->weight_format();
       w.lm_head = model->lm_head_format();
-      w.kv = a.kv;
+      w.kv = *a.kv;
       auto b = pllm::perf::decode_bound(model->config(), w, *hw);
       std::println(stderr, "[pllm] hardware limit on {}: {:.1f} tok/s ({:.2f} GB/token) -> decode at {:.0f}% of it",
                    hw->name, b.tok_s, b.bytes / 1e9, 100 * first.decode_tok_s() / b.tok_s);
@@ -313,8 +335,13 @@ int run_model(Backend& be, const Args& a, const pllm::Tokenizer& tok, const Job&
   std::println(stderr,
                  "[pllm] load {:.2f} s | {} requests | generated {} tok in {:.2f} s = {:.1f} tok/s | "
                  "mean TTFT {:.3f} s | {} steps, max {} seqs/step, {} preemptions{} | {}",
-                 load_s, served, total, wall, total / wall, ttft, k.steps, k.max_seqs_per_step, k.preemptions,
+                 load_s, served, total, wall, total / wall, pllm::eval::Result::mean(ttft), k.steps, k.max_seqs_per_step, k.preemptions,
                  reuse, backend_desc);
+  if (served > 1 && !per_token.empty()) {
+    using R = pllm::eval::Result;
+    std::println(stderr, "[pllm] half / 95% of the requests: first token within {:.3f} / {:.3f} s, then {:.1f} / {:.1f} ms per token or less",
+                 R::quantile(ttft, 0.5), R::quantile(ttft, 0.95), 1e3 * R::quantile(per_token, 0.5), 1e3 * R::quantile(per_token, 0.95));
+  }
   std::print(stderr, "{}", notes);
   return rc;
 }
@@ -366,7 +393,7 @@ int roofline_main(int argc, char** argv) {
     else ok = false;
     if (!ok) return bad_option(k, v), 2;
   }
-  w.weights = m.weights, w.lm_head = m.lm_head, w.kv = m.kv;
+  w.weights = m.weights, w.lm_head = m.lm_head, w.kv = m.kv.value_or(pllm::KvFormat::kFp32);
   auto cfg = pllm::load_config(m.model + "/config.json");
   auto hw = resolve_hw(hw_name, bw, tflops);
   if (!cfg || !hw) {
@@ -403,12 +430,14 @@ int roofline_main(int argc, char** argv) {
 
 // `pllm ppl`: perplexity on a token file and, for a quantized model, KL divergence from bf16.
 template <class B>
-int ppl_run(B& be, const ModelOptions& m, const std::string& awq, const std::vector<int>& tokens, int ctx, int windows) {
+int ppl_run(B& be, const ModelOptions& m, const std::string& awq, const std::vector<int>& tokens, int ctx, int windows,
+            bool with_ref) {
   using Model = pllm::Qwen3<B>;
   auto model = Model::load(m.model, be, {.weights = m.weights, .lm_head = m.lm_head, .awq = awq});
-  std::optional<Model> ref;  // bf16 weights, fp32 K/V: loaded when the test model differs from it in either
-  if (model && (m.weights != pllm::WeightFormat::kBf16 || m.lm_head.value_or(m.weights) != pllm::WeightFormat::kBf16 ||
-                m.kv != pllm::KvFormat::kFp32)) {
+  // bf16 weights, fp32 K/V: loaded when the test model differs from it in either. --ref 0 skips it when both don't fit.
+  std::optional<Model> ref;
+  if (with_ref && model && (m.weights != pllm::WeightFormat::kBf16 || m.lm_head.value_or(m.weights) != pllm::WeightFormat::kBf16 ||
+                *m.kv != pllm::KvFormat::kFp32)) {
     auto r = Model::load(m.model, be);
     if (!r) return std::println(stderr, "pllm: {}", r.error()), 1;
     ref.emplace(std::move(*r));
@@ -420,14 +449,14 @@ int ppl_run(B& be, const ModelOptions& m, const std::string& awq, const std::vec
                         bad - tokens.begin(), vocab - 1), 2;
   windows = std::min(windows, int(tokens.size() / size_t(ctx)));
   const auto t0 = clock_type::now();
-  auto r = pllm::eval::evaluate(*model, ref ? &*ref : nullptr, tokens, ctx, windows, m.kv);
+  auto r = pllm::eval::evaluate(*model, ref ? &*ref : nullptr, tokens, ctx, windows, *m.kv);
   const double secs = std::chrono::duration<double>(clock_type::now() - t0).count();
   using R = pllm::eval::Result;
   auto ppl = [](const std::vector<double>& nll) { return std::exp(R::mean(nll)); };
   std::println("[pllm] ppl: {} windows x {} tokens, {} scored positions (second half of each window), {:.1f} s", windows,
                ctx, r.nll.size(), secs);
   const std::string name = m.weights_name() + (awq.empty() ? "" : " + AWQ") +
-                           (m.kv == pllm::KvFormat::kFp32 ? "" : " + bf16 KV");
+                           (*m.kv == pllm::KvFormat::kFp32 ? "" : " + bf16 KV");
   std::println("  {}  PPL {:.4f} ± {:.4f}", name, ppl(r.nll), ppl(r.nll) * R::stderr_of(r.nll));
   if (ref) {
     std::vector<double> diff(r.nll.size());  // paired: same positions, so the noise of the text cancels
@@ -446,13 +475,14 @@ int ppl_run(B& be, const ModelOptions& m, const std::string& awq, const std::vec
 int ppl_main(int argc, char** argv) {
   ModelOptions m;
   std::string tokens_path, awq, backend = "cpu";
-  int ctx = 512, windows = 32, threads = 0;
+  int ctx = 512, windows = 32, threads = 0, with_ref = 1;
   for (int i = 2; i < argc; ++i) {
     std::string_view k = argv[i];
     if (i + 1 >= argc) return bad_option(k, nullptr), 2;
     const char* v = argv[++i];
     bool ok = true;
     if (parse_model_option(k, v, m)) continue;
+    else if (k == "--ref") ok = number(v, with_ref) && (with_ref == 0 || with_ref == 1);
     else if (k == "--tokens") tokens_path = v;
     else if (k == "--ctx") ok = number(v, ctx);
     else if (k == "--windows") ok = number(v, windows);
@@ -462,7 +492,8 @@ int ppl_main(int argc, char** argv) {
     else ok = false;
     if (!ok) return bad_option(k, v), 2;
   }
-  constexpr int kChunk = pllm::Qwen3<pllm::CpuBackend>::kMaxChunk;
+  if (!m.kv) m.kv = default_kv(backend);
+  constexpr int kChunk = pllm::eval::kEvalChunk;
   if (tokens_path.empty() || ctx <= 0 || ctx % (2 * kChunk) != 0 || windows <= 0) {
     std::println(stderr, "pllm ppl: need --tokens FILE, and --ctx a multiple of {}", 2 * kChunk);
     return 2;
@@ -472,17 +503,15 @@ int ppl_main(int argc, char** argv) {
   std::vector<int> tokens(bytes->size() / sizeof(int32_t));
   std::memcpy(tokens.data(), bytes->data(), tokens.size() * sizeof(int32_t));
   if (tokens.size() < size_t(ctx)) return std::println(stderr, "pllm ppl: fewer tokens than one window"), 2;
-  if (backend == "cuda" && m.kv != pllm::KvFormat::kFp32)
-    return std::println(stderr, "pllm: --kv bf16 is CPU-only for now"), 2;
   if (backend == "cpu") {
     pllm::ThreadPool pool(threads > 0 ? threads : pllm::ThreadPool::default_threads());
     pllm::CpuBackend be(pool);
-    return ppl_run(be, m, awq, tokens, ctx, windows);
+    return ppl_run(be, m, awq, tokens, ctx, windows, with_ref != 0);
   }
 #if PLLM_CUDA
   if (backend == "cuda") {
     pllm::CudaBackend be;
-    return ppl_run(be, m, awq, tokens, ctx, windows);
+    return ppl_run(be, m, awq, tokens, ctx, windows, with_ref != 0);
   }
 #endif
   std::println(stderr, "pllm: backend '{}' not available in this build", backend);
@@ -501,10 +530,7 @@ int main(int argc, char** argv) {
     std::println(stderr, "--trace needs the traced build: cmake --preset cpu-traced && cmake --build --preset cpu-traced");
     return 2;
   }
-  if (a.backend == "cuda" && a.kv != pllm::KvFormat::kFp32) {
-    std::println(stderr, "pllm: --kv bf16 is CPU-only for now");
-    return 2;
-  }
+  if (!a.kv) a.kv = default_kv(a.backend);
   if (a.backend != "cpu" && (a.backend != "cuda" || !PLLM_CUDA)) {
     std::println(stderr, "pllm: backend '{}' not available in this build (cuda needs the cuda preset)", a.backend);
     return 2;
@@ -570,7 +596,7 @@ int main(int argc, char** argv) {
 #if PLLM_CUDA
   if (a.backend == "cuda") {
     pllm::CudaBackend be;
-    rc = run_model(be, a, *tok, job, tracer, "backend cuda (UNTESTED code path)");
+    rc = run_model(be, a, *tok, job, tracer, "backend cuda");
   } else
 #endif
   {

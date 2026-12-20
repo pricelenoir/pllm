@@ -9,7 +9,7 @@ threads.
 - bf16, int8 and int4 weights, with optional AWQ scales
 - Perplexity evaluation, roofline estimates and Perfetto traces
 - CPU backend for ARM (NEON) and x86-64 (portable code)
-- CUDA backend: untested, never compiled with nvcc or run on a GPU
+- CUDA backend for NVIDIA GPUs from Turing (T4, RTX 20) on
 
 ## Requirements
 

@@ -25,7 +25,6 @@ inline float widen(uint16_t b) { return bf16_to_f32(b); }  // `shll #16` on NEON
 // pins the shape: 4-wide NEON vectors × 8 interleaved accumulators = 32 partial sums, i.e. 8 independent `fmla` chains
 // (enough to hide fmla's ~4-cycle latency), then LLVM's own vector reduction (`fadd.4s` tree + `faddp`).
 // Pinning the shape fixes the summation order, so it can't silently change with a compiler version's cost model.
-// Hand-written partial sums in scalar code were slower: the SLP vectorizer fell back to 2-wide vectors.
 // https://clang.llvm.org/docs/LanguageExtensions.html#extensions-to-specify-floating-point-flags
 // https://llvm.org/docs/Vectorizers.html#pragma-loop-hint-directives
 template <class W>
@@ -57,8 +56,8 @@ namespace {
 // weights holding the same values give bit-identical results. Both properties are tested.
 //
 // 4 accumulators = 4 independent fmla chains per dot, enough for decode (1 row x 1 token) to stay memory-bound with
-// one sequential weight stream per thread. Interleaving 4 rows (4 short streams) measured 25% slower on an M1 Pro,
-// because each core's hardware prefetcher keeps retraining.
+// one sequential weight stream per thread. Interleaving more rows would give each core several short streams, and its
+// hardware prefetcher would keep retraining.
 // https://gcc.gnu.org/onlinedocs/gcc/Vector-Extensions.html · https://clang.llvm.org/docs/LanguageExtensions.html#vectors-and-extended-vectors
 typedef float f4 __attribute__((vector_size(16)));
 typedef uint16_t u16x4 __attribute__((vector_size(8)));
@@ -116,7 +115,7 @@ template <class WV>
 void matmul_impl(float* y, const float* x, const WV& w, int n, int k, int rows, ThreadPool& pool) {
   // Parallelize over output rows (= weight rows), ~4 claims per thread: e.g. qkv (4096 rows, 6 threads)
   // -> 170 rows = 340 KB contiguous per claim. Long contiguous runs keep each core's hardware prefetcher
-  // streaming; 32 KB claims restarted it constantly and capped 4 threads at 2.2x one thread on an M1 Pro.
+  // streaming; short claims would restart it constantly.
   // 4 claims per thread still leaves room to balance uneven cores.
   // Loop order: for each pair of weight rows, sweep all n tokens, so the rows are read from DRAM once and
   // reused from L1 for the whole batch (x, at most 64 x 12 KB, is re-read from L2 for each row pair).
@@ -175,8 +174,8 @@ inline void quantize_group_scalar(const float* v, int8_t* q, float& s_out, int8_
 #if defined(__ARM_NEON)
 // NEON: 16 vectors per group. Same operations as the scalar definition: max |x| is exact in any order (vmaxnmq, like
 // std::max here, ignores a NaN second operand), x * inv is the same IEEE multiply, vcvtnq rounds to nearest-even like
-// nearbyint in the default mode, the clamp is the same, and vfmaq is the same fused multiply-add. ~5x faster than the
-// scalar form, which matters because at n = 1 this runs single-threaded before every matmul.
+// nearbyint in the default mode, the clamp is the same, and vfmaq is the same fused multiply-add. Speed
+// matters here because at n = 1 this runs single-threaded before every matmul.
 inline void quantize16(const float32x4_t* v, float inv, int8_t* out) {
   const int32x4_t lo = vdupq_n_s32(-127), hi = vdupq_n_s32(127);
   for (int i = 0; i < 16; i += 4) {
@@ -605,7 +604,7 @@ void rope(float* x, const float* cos, const float* sin, int head_dim) {
   }
 }
 
-// exp(y) for 4 floats at once (libm's exp is scalar: ~12 ns per call on an M1 Pro, so ~2 ms over a 152K-entry
+// exp(y) for 4 floats at once (libm's exp is scalar, which is slow over a 152K-entry
 // vocabulary). exp(y) = 2^k · 2^f with k = round(y · log2 e), f in [-0.5, 0.5] and 2^f by its degree-6 Taylor
 // series: relative error < 2e-7. Below -87 (where 2^k would leave the normal float range) the result is exactly 0,
 // like expf's underflow; callers pass y <= 0 (x - max), so it never overflows.
@@ -813,7 +812,7 @@ void attention_impl(float* ctx, const float* qkv, int stride, const T* k_pool, c
   //
   // One work item per (token, KV head), handling the query heads that share it 2 at a time, so each K and V row is
   // read once for both. Decode with one request has only 8 items for 6 threads. One item per query head balances
-  // better, but then two cores pull the same K/V from DRAM, which was slower at every context from 64 to 4,096 tokens.
+  // better, but then two cores pull the same K/V from DRAM.
   // - scores: the matmul micro-kernel `tile`, with positions as weight rows (16 contiguous rows per page) and the
   //   heads as tokens, so every q.k dot has tile's fixed order;
   // - context: per output element, an fma chain over positions in order (attn_v).

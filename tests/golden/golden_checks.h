@@ -1,7 +1,7 @@
 // Golden checks shared by every backend: pllm's Qwen3 vs Hugging Face fp32 activations (scripts/dump_golden.py).
-// test_qwen3_golden.cpp runs them on CpuBackend, test_cuda_golden.cpp on CudaBackend, with the same data and tolerances
-// (both backends compute in fp32 with bf16 weights; only the summation order differs).
+// test_qwen3_golden.cpp runs them on CpuBackend, test_cuda_golden.cpp on CudaBackend, with the same data.
 #pragma once
+#include <bit>
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -17,8 +17,9 @@
 
 namespace pllm::golden {
 
-constexpr double kTolHidden = 1e-4;  // normalized max error, every hidden state / intermediate
-constexpr double kTolLogits = 1e-3;  // absolute, logits
+// The CPU computes in fp32 like the reference. The GPU rounds every bf16 matmul's activations to bf16 (8 bits of precision).
+template <class B> constexpr double kTolHidden = B::kHostMemory ? 1e-4 : 2.5e-2;  // normalized max error, every hidden state
+template <class B> constexpr double kTolLogits = B::kHostMemory ? 1e-3 : 0.25;  // absolute, logits
 
 // Observer that records every probe as a dense [rows, cols] host copy, appending across forward calls (a long
 // prompt runs as several chunks). The probed pointer is backend memory, so it is copied out with
@@ -64,7 +65,7 @@ void check_layer0(Qwen3<B>& model) {
     ASSERT_EQ(ours.size(), ref.size()) << name;
     auto e = test::compare(ours.data(), ref.data(), ref.size());
     std::printf("  [%s] %-16s max_abs %.3g  ref_max %.3g  normalized %.3g\n", B::kName, name, e.max_abs, e.ref_max, e.normalized());
-    EXPECT_LE(e.normalized(), kTolHidden) << name;
+    EXPECT_LE(e.normalized(), kTolHidden<B>) << name;
   }
 }
 
@@ -88,7 +89,7 @@ void check_hidden_and_logits(Qwen3<B>& model, const char* case_name) {
     worst = std::max(worst, e.normalized());
     if (i % 7 == 0 || i == L || i == 3)
       std::printf("  [%s] hidden[%2d] max_abs %.3g  ref_max %8.1f  normalized %.3g\n", B::kName, i, e.max_abs, e.ref_max, e.normalized());
-    EXPECT_LE(e.normalized(), kTolHidden) << "hidden state " << i;
+    EXPECT_LE(e.normalized(), kTolHidden<B>) << "hidden state " << i;
   }
   auto fn = test::golden_f32(g, "final_norm");
   auto efn = test::compare(obs.data[{Probe::kFinalNorm, -1}].data(), fn.data(), fn.size());
@@ -96,8 +97,8 @@ void check_hidden_and_logits(Qwen3<B>& model, const char* case_name) {
   auto el = test::compare(logits.data(), ref_logits.data(), ref_logits.size());
   std::printf("  [%s] worst hidden normalized %.3g | final_norm normalized %.3g | logits max_abs %.3g (ref_max %.1f)\n",
               B::kName, worst, efn.normalized(), el.max_abs, el.ref_max);
-  EXPECT_LE(efn.normalized(), kTolHidden);
-  EXPECT_LE(el.max_abs, kTolLogits);
+  EXPECT_LE(efn.normalized(), kTolHidden<B>);
+  EXPECT_LE(el.max_abs, kTolLogits<B>);
   EXPECT_EQ(cpu::argmax(logits.data(), int(logits.size())), cpu::argmax(ref_logits.data(), int(ref_logits.size())));
 }
 
@@ -118,11 +119,11 @@ void check_incremental_matches_batched(Qwen3<B>& model, const char* case_name) {
   EXPECT_EQ(s2.len, T);
   auto e = test::compare(incr.data(), batched.data(), size_t(V));
   std::printf("  [%s] incremental vs batched logits: max_abs %.3g\n", B::kName, e.max_abs);
-  EXPECT_LE(e.normalized(), kTolHidden);
+  EXPECT_LE(e.normalized(), kTolHidden<B>);
 }
 
 // Chunk::all_logits: one chunk's logits for every position must equal feeding the tokens one at a time (each with
-// want_logits). Returns the worst normalized difference over all rows; on the CPU it is exactly 0.
+// want_logits). Returns the worst normalized difference over all rows, which should be 0.
 template <class B>
 double check_all_logits_match_incremental(Qwen3<B>& model, const char* case_name) {
   auto g = open_golden(case_name);
@@ -144,7 +145,24 @@ double check_all_logits_match_incremental(Qwen3<B>& model, const char* case_name
   return worst;
 }
 
-// Greedy generation through the full engine must match HF generate() token for token.
+// Greedy tokens must be HF's. They may part only at a near-tie, where the top two logits are closer than the logit tolerance:
+// given HF's tokens up to there, the model's logit for HF's next token is that close to the top. Later tokens then differ too.
+template <class B>
+void expect_greedy(Qwen3<B>& model, std::vector<int> prompt, const std::vector<int>& got, const std::vector<int>& expected) {
+  ASSERT_EQ(got.size(), expected.size());
+  const size_t match = size_t(std::ranges::mismatch(got, expected).in1 - got.begin());
+  if (match == got.size()) return;
+  prompt.insert(prompt.end(), expected.begin(), expected.begin() + std::ptrdiff_t(match));
+  std::vector<float> logits(size_t(model.config().vocab));
+  auto cache = model.make_cache(int(prompt.size()));
+  Sequence seq;
+  NullObserver obs;
+  model.forward(prompt.data(), int(prompt.size()), seq, cache, logits.data(), obs);
+  EXPECT_LE(std::ranges::max(logits) - logits[size_t(expected[match])], kTolLogits<B>)
+      << "token " << match << " is " << got[match] << ", HF has " << expected[match];
+}
+
+// Greedy generation through the full engine against HF generate().
 template <class B>
 void check_greedy(Qwen3<B>& model, const char* case_name) {
   auto g = open_golden(case_name);
@@ -157,7 +175,7 @@ void check_greedy(Qwen3<B>& model, const char* case_name) {
   opt.stop_ids = {151643, 151645};
   std::vector<int> got;
   auto st = engine.generate(prompt, opt, [&](int id) { got.push_back(id); return true; });
-  EXPECT_EQ(got, expected);
+  expect_greedy(model, prompt, got, expected);
   int match = 0;
   while (match < int(std::min(got.size(), expected.size())) && got[size_t(match)] == expected[size_t(match)]) ++match;
   std::printf("  [%s] %s: %d/%zu greedy tokens match | prefill %.1f tok/s, decode %.1f tok/s\n", B::kName, case_name,
@@ -166,8 +184,7 @@ void check_greedy(Qwen3<B>& model, const char* case_name) {
 
 // ---- Batching ----
 
-// Two sequences in one forward call give the same logits as each sequence alone. On the CPU this is exact
-// (rows are computed independently, same summation order); other backends get the hidden-state tolerance.
+// Two sequences in one forward call give the same logits as each sequence alone, to the last bit.
 template <class B>
 void check_batched_logits_match_single(Qwen3<B>& model) {
   auto ta = test::golden_i32(open_golden("basic"), "tokens"), tb = test::golden_i32(open_golden("chat"), "tokens");
@@ -183,17 +200,12 @@ void check_batched_logits_match_single(Qwen3<B>& model) {
   model.forward(chunks, 2, cache, both.data(), obs);
   auto ea = test::compare(both.data(), la.data(), V), eb = test::compare(both.data() + V, lb.data(), V);
   std::printf("  [%s] batched vs single logits: max_abs %.3g / %.3g\n", B::kName, ea.max_abs, eb.max_abs);
-  if constexpr (B::kHostMemory) {
-    EXPECT_EQ(ea.max_abs, 0.0);
-    EXPECT_EQ(eb.max_abs, 0.0);
-  } else {
-    EXPECT_LE(ea.normalized(), kTolHidden);
-    EXPECT_LE(eb.normalized(), kTolHidden);
-  }
+  EXPECT_EQ(ea.max_abs, 0.0);
+  EXPECT_EQ(eb.max_abs, 0.0);
 }
 
 // Submits `copies` x {basic, chat} to one engine (the second half `stagger` steps after the first), runs it to
-// completion, and checks every request's greedy output against HF token for token. Returns the counters so the
+// completion, and checks that all requests of a case get the same tokens, and those against HF's. Returns the counters so the
 // caller can assert the scenario happened (batching, mixed steps, preemption).
 template <class B>
 EngineCounters check_concurrent_greedy(Qwen3<B>& model, EngineOptions eo, int copies, int stagger) {
@@ -223,7 +235,11 @@ EngineCounters check_concurrent_greedy(Qwen3<B>& model, EngineOptions eo, int co
   submit_half(1);
   engine.run(on_token);
   EXPECT_EQ(int(which.size()), 2 * copies);
-  for (auto [id, c] : which) EXPECT_EQ(got[id], expected[c]) << "request " << id << " (" << cases[c] << ")";
+  const std::vector<int>* first[2] = {};
+  for (auto [id, c] : which) {
+    if (!first[c]) expect_greedy(model, prompt[c], *(first[c] = &got[id]), expected[c]);
+    EXPECT_EQ(got[id], *first[c]) << "request " << id << " (" << cases[c] << ")";
+  }
   EXPECT_EQ(engine.cache().free_pages(), engine.cache().num_pages);  // every page returned
   const auto& k = engine.counters();
   std::printf("  [%s] %d requests, kv %d tokens, max_running %d: %d steps (%d mixed), max %d seqs/step, %d preemptions\n",
@@ -266,9 +282,8 @@ void check_prefix_shared_logits(Qwen3<B>& model) {
   auto eh = test::compare(ls.data(), ref.data(), V);
   std::printf("  [%s] %d shared pages: shared vs fresh logits max_abs %.3g | vs HF max_abs %.3g\n", B::kName,
               shared_pages, e.max_abs, eh.max_abs);
-  if constexpr (B::kHostMemory) EXPECT_EQ(e.max_abs, 0.0);
-  else EXPECT_LE(e.normalized(), kTolHidden);
-  EXPECT_LE(eh.max_abs, kTolLogits);
+  EXPECT_EQ(e.max_abs, 0.0);
+  EXPECT_LE(eh.max_abs, kTolLogits<B>);
 }
 
 struct PrefixRun {
@@ -276,17 +291,26 @@ struct PrefixRun {
   std::vector<GenerateStats> stats;  // per case, in submission order
 };
 
-// Runs golden `cases` through one engine and checks every output against HF's greedy tokens. Request i is submitted
-// after i * stagger steps, or (stagger < 0) after the previous request finished.
+// Runs golden `cases` through one engine and checks every output: against HF's greedy tokens on the CPU, and on the GPU
+// against the same request in an engine of its own without a prefix cache (its rounding can turn a near-tie in HF's logits).
+// Request i is submitted after i * stagger steps, or (stagger < 0) after the previous request finished.
 template <class B>
 PrefixRun check_prefix_greedy(Qwen3<B>& model, EngineOptions eo, const std::vector<const char*>& cases, int stagger) {
   std::vector<std::vector<int>> prompt, expected;
+  trace::NullTracer tracer;
   for (const char* c : cases) {
     auto g = open_golden(c);
     prompt.push_back(test::golden_i32(g, "tokens"));
     expected.push_back(test::golden_i32(g, "greedy"));
+    if constexpr (!B::kHostMemory) {
+      GenerateOptions opt;
+      opt.max_tokens = int(expected.back().size());
+      opt.stop_ids = {151643, 151645};
+      expected.back().clear();
+      Engine<B, trace::NullTracer> alone(model, tracer, {.kv_tokens = 512, .prefix_cache = false});
+      alone.generate(prompt.back(), opt, [&](int id) { expected.back().push_back(id); return true; });
+    }
   }
-  trace::NullTracer tracer;
   Engine<B, trace::NullTracer> engine(model, tracer, eo);
   std::vector<int> ids;
   std::map<int, std::vector<int>> got;
@@ -393,13 +417,13 @@ struct LoadedRun {
 };
 
 // The same target, sharing every forward pass with `others` sequences (random prompts of 5-60 tokens, greedy
-// decoding, retired at 100 tokens). A seeded random scheduler varies the load: each step it shuffles the batch order,
+// decoding, retired at 100 tokens, or later so that they outlast a long target prompt). A seeded random scheduler varies the load: each step it shuffles the batch order,
 // skips a random quarter of the sequences, and cuts prompts into random chunks of 1-24 tokens, inside the engine's
 // 64-token budget. The KV pool is shared, so pages interleave between sequences.
 template <class B>
 LoadedRun loaded_logits(Qwen3<B>& model, const std::vector<int>& prompt, int steps, uint64_t seed, int others = 15,
                         KvFormat kv = KvFormat::kFp32) {
-  constexpr int kRetire = 100;
+  const int kRetire = 100 + int(prompt.size()) / 8;
   const int V = model.config().vocab;
   std::mt19937_64 rng(seed);
   auto uni = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
@@ -412,7 +436,7 @@ LoadedRun loaded_logits(Qwen3<B>& model, const std::vector<int>& prompt, int ste
   st[0].tokens = prompt;
   for (size_t i = 1; i < st.size(); ++i)
     for (int j = uni(5, 60); j > 0; --j) st[i].tokens.push_back(uni(0, 151642));  // ordinary (non-special) ids
-  auto cache = model.make_cache(int(st.size()) * (kRetire + 32), 16, kv);
+  auto cache = model.make_cache(int(st.size()) * (kRetire + 32) + int(prompt.size()), 16, kv);
   std::vector<float> logits(size_t(Qwen3<B>::kMaxChunk) * size_t(V));
   std::vector<int> order(st.size());
   std::vector<Chunk> chunks;
@@ -461,13 +485,20 @@ LoadedRun loaded_logits(Qwen3<B>& model, const std::vector<int>& prompt, int ste
 }
 
 // The target's 17 logit rows under two random loads must equal its solo rows bit for bit (`==` on
-// every float). Expected on every backend: the CUDA kernels also fix their summation order independently of the batch.
+// every float). `prompt_len` > 0 pads the prompt with random ids to that length. The printed fingerprint hashes the solo
+// logits' bits: equal fingerprints on two machines mean bit-identical logits there. Expected on every backend: the CUDA kernels also fix their summation order independently of the batch.
 template <class B>
-void check_deterministic_under_load(Qwen3<B>& model, KvFormat kv = KvFormat::kFp32) {
-  const auto prompt = test::golden_i32(open_golden("sys_b"), "tokens");
+void check_deterministic_under_load(Qwen3<B>& model, KvFormat kv = KvFormat::kFp32, int prompt_len = 0) {
+  auto prompt = test::golden_i32(open_golden("sys_b"), "tokens");
+  std::mt19937_64 rng(11);
+  while (int(prompt.size()) < prompt_len) prompt.push_back(int(rng() % 151643));  // ordinary (non-special) ids
   const int steps = 16;
   const size_t V = size_t(model.config().vocab);
   const auto solo = solo_logits(model, prompt, steps, kv);
+  uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a over 32-bit words
+  for (float f : solo) h = (h ^ std::bit_cast<uint32_t>(f)) * 0x100000001b3ULL;
+  std::printf("  [%s] %s, %zu-token prompt, solo logits fingerprint %016llx\n", B::kName,
+              format_name(model.weight_format()).data(), prompt.size(), static_cast<unsigned long long>(h));
   for (uint64_t seed : {1u, 2u}) {
     const auto run = loaded_logits(model, prompt, steps, seed, 15, kv);
     ASSERT_EQ(run.logits.size(), solo.size());

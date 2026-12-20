@@ -15,7 +15,9 @@ class CpuBackend {
  public:
   static constexpr const char* kName = "cpu";
   static constexpr bool kHostMemory = true;  // buffers are directly readable by the caller
+  static constexpr int kMaxChunk = 64;       // tokens per forward pass
   static constexpr bool kBf16Kv = true;      // KV cache can be bf16
+  static constexpr int kWidthMultiple = 1;   // a bf16 matrix can have any k
   template <class T> using Buffer = std::vector<T>;
 
   explicit CpuBackend(ThreadPool& pool) : pool_(pool) {}
@@ -23,8 +25,8 @@ class CpuBackend {
   // ---- memory ----
   template <class T> Buffer<T> upload(std::vector<T>&& host) { return std::move(host); }  // no copy
   template <class T> Buffer<T> zeros(size_t n) { return Buffer<T>(n, T{}); }
-  // Quantized weights arrive row-major (quantize_int8/int4, the layout CUDA reads); the CPU kernels read 4-row
-  // blocks interleaved 4 bytes at a time.
+  // Weights arrive row-major. The CPU kernels read bf16 as it is, and int8/int4 in 4-row blocks interleaved 4 bytes at a time.
+  void prepare_bf16(std::vector<uint16_t>&, int, int) {}
   void prepare_int8(std::vector<int8_t>& q8, std::vector<float>& scale, int rows, int k) {
     std::vector<int8_t> q(q8.size());
     std::vector<float> s(scale.size());
@@ -82,7 +84,15 @@ class CpuBackend {
       }
     });
   }
+  // x += dx, then y = rmsnorm(x): one kernel launch on a GPU.
+  void add_rmsnorm(float* y, float* x, const float* dx, const float* w, int rows, int dim, float eps) {
+    add(x, dx, size_t(rows) * size_t(dim));
+    rmsnorm(y, x, w, rows, dim, eps);
+  }
   void add(float* y, const float* x, size_t count) { cpu::add(y, x, int(count)); }
+  void argmax(int* out, const float* x, int rows, int dim) {
+    for (int r = 0; r < rows; ++r) out[r] = cpu::argmax(x + size_t(r) * size_t(dim), dim);
+  }
 
  private:
   ThreadPool& pool_;

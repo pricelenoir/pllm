@@ -4,8 +4,7 @@
 // Decode reads every weight once per token, so its speed is (memory bandwidth) / (bytes of weights), and storing a
 // weight in 8 bits instead of 16 halves the bytes. Each group of 64 consecutive weights in a row shares one fp32 scale:
 // w ≈ q · scale with q in [-127, 127], scale = max|w| / 127 over the group (symmetric, round to nearest).
-// "Weight-only" quantization (the CUDA backend) keeps activations in fp32 and turns the weights back into floats inside
-// the matmul, so only memory traffic changes. The CPU backend quantizes activations too (kernels/cpu/kernels.h).
+// Both backends quantize the activations too, so a group's dot product is an exact integer (kernels/cpu/kernels.h).
 #pragma once
 #include <cstdint>
 #include <optional>
@@ -16,6 +15,7 @@ namespace pllm {
 // int4 is the same idea with 4-bit q in [-8, 7], two per byte: half the bytes again.
 enum class WeightFormat : uint8_t { kBf16, kInt8, kInt4 };
 constexpr int kQuantGroup = 64;   // weights per scale (along a row, i.e. along k) for int8, and per activation group
+constexpr float kOutlier = 20.0f;  // an activation group with a larger |x| gets a second int8 block
 constexpr int kQuant4Group = 32;  // weights per scale for int4 (with AWQ, 25% lower KL than groups of 64)
 
 constexpr double bytes_per_weight(WeightFormat f) {

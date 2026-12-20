@@ -33,7 +33,7 @@ TEST_P(Qwen3GoldenCase, GreedyMatchesHF) {
 }
 INSTANTIATE_TEST_SUITE_P(Cases, Qwen3GoldenCase, ::testing::Values("basic", "chat"));
 
-// int8 weights are not exact. The error bounds are ~2x the measured values (worst hidden 0.039, logits 0.59).
+// int8 weights are not exact. The error bounds leave about 2x headroom.
 // Token agreement is teacher-forced (HF's prefix at every position). Free-running greedy is reported but not asserted:
 // one near-tie early on changes every later token (sys_a diverges at token 15 of 32).
 TEST(Qwen3Int8, CloseToHF) {
@@ -47,11 +47,9 @@ TEST(Qwen3Int8, CloseToHF) {
   }
 }
 
-// int4 weights are much further from HF than int8 (WikiText-2, without AWQ: KL 0.20, +13.2% PPL). Measured here: worst
-// hidden 1.04, logits 6.21, teacher-forced >= 24/32. The bounds are looser, ~2x the values for groups of 64 (1.31,
-// 8.36, >= 23/32). The worst normalized hidden error reaches ~1, i.e. as large as the hidden state's biggest value
-// (~8,000, a massive activation) at some layer: the metric saturates at 4 bits, and KL on real text (`pllm ppl`) is the
-// measure to trust. What must hold: the first token matches HF, and most teacher-forced tokens do.
+// int4 weights are much further from HF than int8, so the bounds are looser. The worst normalized hidden error reaches ~1,
+// i.e. as large as the hidden state's biggest value (a massive activation) at some layer: the metric saturates at 4 bits,
+// and KL on real text (`pllm ppl`) is the measure to trust. What must hold: the first token matches HF, and most teacher-forced tokens do.
 TEST(Qwen3Int4, CloseToHF) {
   PLLM_REQUIRE_MODEL();
   for (const char* c : {"basic", "chat", "sys_a", "sys_b"}) {

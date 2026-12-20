@@ -3,8 +3,8 @@
 #   1. src/kernels/cuda/backend.cu, device side (sm_89) and host side, with clang's CUDA front end against the
 #      stub SDK in tests/cuda_stub/ (-fsyntax-only: nothing is generated or linked);
 #   2. the host C++ that instantiates Qwen3<CudaBackend> (model, CLI, CUDA tests) with PLLM_CUDA=1.
-# This catches syntax and type errors only. It isn't nvcc and runs nothing: CUDA stays "untested" until
-# `cmake --preset cuda && ctest --preset cuda` passes on a real GPU.
+# This catches syntax and type errors only. It isn't nvcc and runs nothing: `cmake --preset cuda && ctest --preset cuda`
+# on a machine with an NVIDIA GPU is the test.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CXX=${CXX:-clang++}
@@ -18,10 +18,10 @@ $CXX -std=c++20 "${common[@]}" "${cuda[@]}" --cuda-device-only src/kernels/cuda/
 echo "[2/3] backend.cu, host side"
 $CXX -std=c++20 "${common[@]}" "${cuda[@]}" --cuda-host-only src/kernels/cuda/backend.cu
 echo "[3/3] host C++ with PLLM_CUDA=1"
-for f in src/model/qwen3.cpp tools/pllm_main.cpp; do $CXX -std=c++23 "${common[@]}" -fsyntax-only "$f"; done
+for f in src/model/qwen3.cpp tools/pllm_main.cpp bench/cuda_bench.cpp; do $CXX -std=c++23 "${common[@]}" -fsyntax-only "$f"; done
 if [[ -n "$GTEST_INC" ]]; then
   for f in tests/golden/test_cuda_golden.cpp tests/unit/test_cuda_ops.cpp; do
     [[ -f "$f" ]] && $CXX -std=c++23 "${common[@]}" -isystem "$GTEST_INC" -fsyntax-only "$f"
   done
 fi
-echo "OK: CUDA code type-checks (still UNTESTED on a GPU)"
+echo "OK: CUDA code type-checks (nothing was run)"

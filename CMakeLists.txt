@@ -12,7 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(PLLM_CUDA)
-  # UNTESTED: the CUDA path has never been built by nvcc or run on a GPU.
+  # nvcc 12.8 works with GCC 14 as its host compiler. The C++23 code must use the same standard library.
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 89)  # RTX 4090 (Ada). H100: -DCMAKE_CUDA_ARCHITECTURES=90
   endif()
@@ -68,6 +68,10 @@ add_executable(matmul_bench bench/matmul_bench.cpp)
 target_link_libraries(matmul_bench PRIVATE pllm_engine pllm_warnings)
 add_executable(attention_bench bench/attention_bench.cpp)
 target_link_libraries(attention_bench PRIVATE pllm_engine pllm_warnings)
+if(PLLM_CUDA)
+  add_executable(cuda_bench bench/cuda_bench.cpp)
+  target_link_libraries(cuda_bench PRIVATE pllm_engine pllm_warnings)
+endif()
 
 # ---- tests -------------------------------------------------------------------
 if(PLLM_BUILD_TESTS)

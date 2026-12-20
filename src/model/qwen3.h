@@ -39,7 +39,7 @@ struct Chunk {
 template <class B>
 class Qwen3 {
  public:
-  static constexpr int kMaxChunk = 64;  // max tokens per forward call, over all sequences
+  static constexpr int kMaxChunk = B::kMaxChunk;  // max tokens per forward call, over all sequences
   template <class T> using Buf = typename B::template Buffer<T>;
 
   struct LoadOptions {
@@ -66,8 +66,10 @@ class Qwen3 {
   // Precondition: every chunk's sequence is reserve()d to len + n, and appears at most once.
   // Appends each chunk's K/V to its sequence and advances seq->len by n. For each chunk with want_logits,
   // in order, writes one row of logits [vocab] to `logits` (host memory); all_logits chunks write n rows.
+  // `top` (optional): also writes each row's most likely token. On a GPU, passing it with logits = nullptr leaves the
+  // logits on the device: greedy decoding then copies 4 bytes per token back instead of 600 KB.
   template <class Obs>
-  void forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs);
+  void forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top = nullptr);
 
   // Single-sequence convenience (tests, simple callers): reserves pages, then runs the tokens in chunks of at most
   // kMaxChunk (any n is fine). If `logits` is non-null, writes the last token's logits [vocab].
@@ -84,7 +86,8 @@ class Qwen3 {
 
  private:
   // A weight matrix in one of the WeightFormats (core/weights.h): bf16 (raw uint16_t bits), or int8 / int4 with group
-  // scales, each about half the bytes of the one before. Norm weights are tiny and stay fp32.
+  // scales, each about half the bytes of the one before. The order of the elements is the backend's (prepare_*).
+  // Norm weights are tiny and stay fp32.
   struct Matrix {
     Buf<uint16_t> bf16;
     Buf<int8_t> q;
@@ -110,12 +113,10 @@ class Qwen3 {
   Config cfg_;
   WeightFormat format_ = WeightFormat::kBf16, lm_head_format_ = WeightFormat::kBf16;
   bool tied_ = true;      // tie_word_embeddings: the lm_head reuses the embedding matrix (HF L424)
-  Buf<uint16_t> embed_;   // [V, H] bf16, for the lookup; also the lm_head when tied and bf16
+  Matrix embed_;          // [V, H] bf16, for the lookup; also the lm_head when tied and bf16
   Matrix lm_head_;        // untied: lm_head.weight in its format; tied: a quantized copy of embed_ (empty if bf16)
   WeightView lm_head() const {
-    return tied_ && lm_head_format_ == WeightFormat::kBf16
-               ? WeightView{WeightFormat::kBf16, embed_.data(), nullptr, nullptr}
-               : lm_head_.view();
+    return (tied_ && lm_head_format_ == WeightFormat::kBf16 ? embed_ : lm_head_).view();
   }
   Buf<float> final_norm_; // [H]
   std::vector<Layer> layers_;
@@ -123,14 +124,14 @@ class Qwen3 {
   // Scratch, sized for kMaxChunk tokens.
   Buf<float> x_, xn_, qkv_, ctx_, tmp_, gate_up_, act_, cos_, sin_, logits_;
   // Per-step batch layout (KvLayout): built on the host (_h), copied to the backend.
-  Buf<int> pos_, slot_, page_off_, pages_;
-  std::vector<int> tok_h_, pos_h_, slot_h_, off_h_, pages_h_, last_h_;
+  Buf<int> pos_, slot_, page_off_, run_, pages_;
+  std::vector<int> tok_h_, pos_h_, slot_h_, off_h_, run_h_, pages_h_, last_h_;
 };
 
 // ------------------------------------------------------------------------------------------------
 template <class B>
 template <class Obs>
-void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs) {
+void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top) {
   B& be = *be_;
   const int H = cfg_.hidden, d = cfg_.head_dim, nh = cfg_.heads, nkv = cfg_.kv_heads;
   const int q_dim = cfg_.q_dim(), kv_dim = cfg_.kv_dim(), qkv_dim = q_dim + 2 * kv_dim;
@@ -140,7 +141,7 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
 
   // ---- Lay out the batch (host): one row per token, all chunks concatenated ----
   // The vectors are members, so after the first few steps this allocates nothing.
-  for (auto* v : {&tok_h_, &pos_h_, &slot_h_, &off_h_, &pages_h_, &last_h_}) v->clear();
+  for (auto* v : {&tok_h_, &pos_h_, &slot_h_, &off_h_, &run_h_, &pages_h_, &last_h_}) v->clear();
   int max_len = 0;
   for (int c = 0; c < count; ++c) {
     const Sequence& s = *chunks[c].seq;
@@ -148,6 +149,7 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
     assert(chunks[c].n >= 1 && int(s.pages.size()) * P >= s.len + chunks[c].n);
     pages_h_.insert(pages_h_.end(), s.pages.begin(), s.pages.end());
     for (int i = 0; i < chunks[c].n; ++i) {
+      if (i % KvLayout::kMaxRun == 0) run_h_.push_back(int(tok_h_.size()));
       tok_h_.push_back(chunks[c].tokens[i]);
       pos_h_.push_back(s.len + i);
       off_h_.push_back(off);
@@ -161,26 +163,32 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
   }
   const int n = int(tok_h_.size()), m = int(last_h_.size());
   assert(n >= 1 && n <= kMaxChunk);
+  run_h_.push_back(n);
   // Grows rarely: with shared prefix pages the batch's page tables can add up to more than the pool's page count.
   if (pages_.size() < pages_h_.size()) pages_ = be.template zeros<int>(std::max(pages_h_.size(), 2 * pages_.size()));
   be.write(pos_.data(), pos_h_.data(), size_t(n));
   be.write(slot_.data(), slot_h_.data(), size_t(n));
   be.write(page_off_.data(), off_h_.data(), size_t(n));
+  be.write(run_.data(), run_h_.data(), run_h_.size());
   be.write(pages_.data(), pages_h_.data(), pages_h_.size());
-  const KvLayout kv{pos_.data(), slot_.data(), page_off_.data(), pages_.data(), P, max_len, int(cache.rows_per_layer())};
+  const KvLayout kv{pos_.data(), slot_.data(), page_off_.data(), pages_.data(), P, max_len, int(cache.rows_per_layer()),
+                    run_.data(), int(run_h_.size()) - 1};
 
   // Embedding lookup: x[t] = embed[token_t], widened bf16 -> fp32   (HF L373)
-  obs.op(Op::kEmbed, -1, [&] { be.embed(x, embed_.data(), tok_h_.data(), n, H); });
+  obs.op(Op::kEmbed, -1, [&] { be.embed(x, embed_.bf16.data(), tok_h_.data(), n, H); });
   obs.probe(be, Probe::kEmbed, -1, x, n, H, H);
 
   // RoPE angles for every token's position, shared by all layers: angle = pos * inv_freq[i] (HF L124).
   be.rope_angles(cos_.data(), sin_.data(), inv_freq_.data(), kv.pos, n, half);
 
+  // Every residual add is followed by a norm, so the two are one op (one GPU launch). Each layer's attention norm
+  // therefore runs at the end of the layer before it, and layer 0's here.
+  obs.op(Op::kAttnNorm, 0, [&] { be.rmsnorm(xn, x, layers_[0].attn_norm.data(), n, H, eps); });
+
   for (int l = 0; l < cfg_.layers; ++l) {
     Layer& L = layers_[size_t(l)];
 
-    // ---- Attention block (HF L296-308) ----
-    obs.op(Op::kAttnNorm, l, [&] { be.rmsnorm(xn, x, L.attn_norm.data(), n, H, eps); });
+    // ---- Attention block (HF L296-308); xn is input_layernorm(x) ----
     obs.probe(be, Probe::kAttnNorm, l, xn, n, H, H);
 
     // One fused matmul for q, k, v: qkv[t] = [q (nh*d) | k (nkv*d) | v (nkv*d)]   (HF L244-246)
@@ -216,22 +224,21 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
     });
     obs.probe(be, Probe::kAttnContext, l, ctx, n, q_dim, q_dim);
 
-    // Output projection, then the first residual add: x = x + o_proj(ctx)   (HF L271, L308)
-    obs.op(Op::kOProj, l, [&] {
-      be.matmul(tmp, ctx, L.wo.view(), n, q_dim, H);
-      be.add(x, tmp, size_t(n) * size_t(H));
-    });
+    // Output projection (HF L271)
+    obs.op(Op::kOProj, l, [&] { be.matmul(tmp, ctx, L.wo.view(), n, q_dim, H); });
     obs.probe(be, Probe::kAttnOut, l, tmp, n, H, H);
 
     // ---- MLP block (HF L311-314): x = x + down(silu(gate(xn)) * up(xn)) ----
-    obs.op(Op::kFfnNorm, l, [&] { be.rmsnorm(xn, x, L.ffn_norm.data(), n, H, eps); });
+    // The first residual add is here: x = x + o_proj(ctx) (HF L308), then xn = post_attention_layernorm(x).
+    obs.op(Op::kFfnNorm, l, [&] { be.add_rmsnorm(xn, x, tmp, L.ffn_norm.data(), n, H, eps); });
     obs.probe(be, Probe::kFfnNorm, l, xn, n, H, H);
     obs.op(Op::kGateUp, l, [&] { be.matmul(gate_up_.data(), xn, L.w_gate_up.view(), n, H, 2 * I); });
     obs.op(Op::kSiluMul, l, [&] { be.silu_mul(act_.data(), gate_up_.data(), n, I); });
-    obs.op(Op::kDown, l, [&] {
-      be.matmul(tmp, act_.data(), L.w_down.view(), n, I, H);
-      be.add(x, tmp, size_t(n) * size_t(H));
-    });
+    obs.op(Op::kDown, l, [&] { be.matmul(tmp, act_.data(), L.w_down.view(), n, I, H); });
+    if (l + 1 < cfg_.layers)
+      obs.op(Op::kAttnNorm, l + 1, [&] { be.add_rmsnorm(xn, x, tmp, layers_[size_t(l + 1)].attn_norm.data(), n, H, eps); });
+    else
+      be.add(x, tmp, size_t(n) * size_t(H));  // the final norm below works on selected rows
     obs.probe(be, Probe::kMlpOut, l, tmp, n, H, H);
     obs.probe(be, Probe::kLayerOut, l, x, n, H, H);
   }
@@ -241,8 +248,10 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
   // are normalized again into tmp, packed together: one lm_head matmul then serves the whole batch.
   obs.op(Op::kFinalNorm, -1, [&] {
     be.rmsnorm(xn, x, final_norm_.data(), n, H, eps);
-    for (int i = 0; i < m; ++i)
-      be.rmsnorm(tmp + size_t(i) * size_t(H), x + size_t(last_h_[size_t(i)]) * size_t(H), final_norm_.data(), 1, H, eps);
+    for (int i = 0, run; i < m; i += run) {  // neighbouring rows together: a decode batch is one call, not m
+      for (run = 1; i + run < m && last_h_[size_t(i + run)] == last_h_[size_t(i)] + run;) ++run;
+      be.rmsnorm(tmp + size_t(i) * size_t(H), x + size_t(last_h_[size_t(i)]) * size_t(H), final_norm_.data(), run, H, eps);
+    }
   });
   obs.probe(be, Probe::kFinalNorm, -1, xn, n, H, H);
   if (m > 0) {
@@ -250,7 +259,9 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
     // On the CPU, write straight into the caller's buffer; otherwise compute on the device and copy back.
     float* out = B::kHostMemory ? logits : logits_.data();
     obs.op(Op::kLmHead, -1, [&] { be.matmul(out, tmp, lm_head(), m, H, cfg_.vocab); });
-    if constexpr (!B::kHostMemory) be.to_host(logits, logits_.data(), size_t(m) * size_t(cfg_.vocab));
+    if (top) be.argmax(top, out, m, cfg_.vocab);
+    if constexpr (!B::kHostMemory)
+      if (logits) be.to_host(logits, logits_.data(), size_t(m) * size_t(cfg_.vocab));
   }
 }
 

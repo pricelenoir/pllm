@@ -27,9 +27,8 @@ void interleave_int8(const int8_t* q, const float* scale, int rows, int k, int8_
 // Its activation quantization, exposed for tests: per-group int8 quantization of n rows of k floats. A group with any
 // |x| > kOutlier also gets a second int8 block for the residual (q2, scale2 > 0); other groups get scale2 = 0 and q2
 // zero-filled.
-// The threshold is 20 where LLM.int8() uses 6: in Qwen3, 6 marks 40% of qkv groups and 62% of lm_head groups for no
-// accuracy gain; 20 marks 1-13%.
-constexpr float kOutlier = 20.0f;
+// The threshold is 20 where LLM.int8() uses 6: in Qwen3, 6 would mark about half of the qkv and lm_head groups, with no
+// gain in accuracy (scripts/activation_outliers.py counts them).
 void quantize_rows(const float* x, int n, int k, int8_t* q, float* scale, int8_t* q2, float* scale2);
 // The scalar definition of quantize_rows (which is NEON-vectorized where available): tests only.
 void quantize_rows_reference(const float* x, int n, int k, int8_t* q, float* scale, int8_t* q2, float* scale2);

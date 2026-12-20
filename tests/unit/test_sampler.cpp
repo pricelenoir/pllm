@@ -62,8 +62,7 @@ TEST(Sampler, RoundingNeverPicksAnImpossibleToken) {
 }
 
 // The draw uses only mt19937_64's bits (fixed by the standard) and plain float math, so these tokens should be the
-// same with libc++ and libstdc++; std::uniform_real_distribution is implementation-defined. Not yet run with
-// libstdc++: `scripts/linux_build.sh linux/amd64 gcc` checks it.
+// same with every standard library; std::uniform_real_distribution is implementation-defined.
 TEST(Sampler, SameDrawsOnEveryPlatform) {
   Sampler s({1.0f, 0.95f, 42});
   std::vector<int> got;

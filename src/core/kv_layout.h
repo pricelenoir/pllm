@@ -9,6 +9,8 @@
 // Inside one layer's pool the KV heads are stored one after another: [kv_head][rows][head_dim]
 // with rows = num_pages * page_size, so row r of head h starts at element (h * rows + r) * head_dim. Attention reads
 // one head at a time, and this way that head's rows are contiguous: one stream the hardware prefetcher can follow.
+// On most GPUs the bf16 pools hold the same rows in the same 16-row stretches, but reorder the values inside a stretch
+// (mma_place in kernels/cuda/backend.cu).
 #pragma once
 
 namespace pllm {
@@ -21,6 +23,11 @@ struct KvLayout {
   int page_size;        // tokens per page (16)
   int max_len;          // max(pos) + 1 over the batch: the longest context any token attends to
   int rows;             // pool rows per KV head in one layer (num_pages * page_size)
+  // Run r is tokens run[r] .. run[r + 1] - 1: at most kMaxRun neighbours in the batch that are consecutive tokens of one
+  // sequence, so they read the same K and V. Only speed depends on it. Without runs (nullptr), every token stands alone.
+  static constexpr int kMaxRun = 8;
+  const int* run = nullptr;  // [runs + 1]
+  int runs = 0;
 };
 
 // Physical row of logical position j for the sequence whose page table starts at pages + off.

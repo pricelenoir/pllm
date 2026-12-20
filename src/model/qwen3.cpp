@@ -81,29 +81,17 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
   std::optional<ThreadPool> quant_pool;
   if (opt.weights != WeightFormat::kBf16 || m.lm_head_format_ != WeightFormat::kBf16) quant_pool.emplace(ThreadPool::default_threads());
 
-  // Reads one or more tensors (rows concatenated: used to fuse q/k/v and gate/up into one matrix) into
-  // host memory, then hands them to the backend. Matrices stay raw bf16; norm weights are widened to fp32.
+  // Reads a norm's weights, widened to fp32, and hands them to the backend.
   // `want`: the element count the config implies; a mismatched checkpoint fails here instead of reading out of bounds.
   // `div` (optional): divide element i by div[i] (AWQ folds 1/s into the norm that feeds a scaled matrix).
-  auto load = [&](std::initializer_list<std::string> names, auto& dst, size_t want, const std::vector<float>& div = {}) {
-    using T = typename std::decay_t<decltype(dst)>::value_type;
-    std::vector<T> all;
-    for (const std::string& name : names) {
-      if (!err.empty()) return;
-      auto one = [&] {
-        if constexpr (std::is_same_v<T, uint16_t>) return st->to_bf16(name);
-        else return st->to_f32(name);
-      }();
-      if (!one) err = one.error();
-      else all.insert(all.end(), one->begin(), one->end());
-    }
-    if (err.empty() && all.size() != want)
-      err = std::format("{}: expected {} values, got {}", *names.begin(), want, all.size());
-    if (err.empty() && !div.empty()) {  // div has `want` entries, so only after the size check
-      if constexpr (std::is_same_v<T, float>)
-        for (size_t i = 0; i < all.size(); ++i) all[i] /= div[i];
-    }
-    if (err.empty()) dst = backend.upload(std::move(all));
+  auto load_norm = [&](const std::string& name, Buf<float>& dst, int want, const std::vector<float>& div = {}) {
+    if (!err.empty()) return;
+    auto w = st->to_f32(name);
+    if (!w) err = w.error();
+    else if (w->size() != size_t(want)) err = std::format("{}: expected {} values, got {}", name, want, w->size());
+    if (!err.empty()) return;
+    for (size_t i = 0; i < div.size(); ++i) (*w)[i] /= div[i];  // div is empty or has `want` entries
+    dst = backend.upload(std::move(*w));
   };
   // A [rows, k] matrix: read bf16, then keep it as bf16 or quantize it to int8/int4 on the host.
   // AWQ: `col_scale` multiplies column j before quantizing; `row_scale` multiplies row r's group scales after (exact:
@@ -123,6 +111,11 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
       return;
     }
     if (format == WeightFormat::kBf16) {
+      if (k % B::kWidthMultiple != 0) {
+        err = std::format("{}: k={} is not a multiple of {}", *names.begin(), k, B::kWidthMultiple);
+        return;
+      }
+      backend.prepare_bf16(w, rows, k);
       dst.bf16 = backend.upload(std::move(w));
       return;
     }
@@ -188,13 +181,13 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
     return std::move(*v);
   };
   const bool layers_q = opt.weights != WeightFormat::kBf16, head_q = m.lm_head_format_ != WeightFormat::kBf16;
-  load({"model.embed_tokens.weight"}, m.embed_, size_t(c.vocab) * size_t(c.hidden));
+  load_matrix({"model.embed_tokens.weight"}, m.embed_, c.vocab, c.hidden, WeightFormat::kBf16);
   const auto head_s = awq_scale("lm_head.awq_scale", c.hidden, head_q);
   // Tied (0.6B to 4B): the lm_head is the embedding, copied only if quantized. Untied (8B and up): its own matrix.
   if (head_q || !c.tied)
     load_matrix({c.tied ? "model.embed_tokens.weight" : "lm_head.weight"}, m.lm_head_, c.vocab, c.hidden,
                 m.lm_head_format_, head_s);
-  load({"model.norm.weight"}, m.final_norm_, size_t(c.hidden), head_s);
+  load_norm("model.norm.weight", m.final_norm_, c.hidden, head_s);
   m.layers_.resize(size_t(c.layers));
   for (int l = 0; l < c.layers && err.empty(); ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -207,13 +200,13 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
       up_rows.assign(size_t(2 * c.intermediate), 1.0f);
       for (int i = 0; i < c.intermediate; ++i) up_rows[size_t(c.intermediate + i)] = 1.0f / down_s[size_t(i)];
     }
-    load({p + "input_layernorm.weight"}, L.attn_norm, size_t(c.hidden), attn_s);
+    load_norm(p + "input_layernorm.weight", L.attn_norm, c.hidden, attn_s);
     load_matrix({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, L.wqkv,
                 c.q_dim() + 2 * c.kv_dim(), c.hidden, opt.weights, attn_s);
-    load({p + "self_attn.q_norm.weight"}, L.q_norm, size_t(c.head_dim));
-    load({p + "self_attn.k_norm.weight"}, L.k_norm, size_t(c.head_dim));
+    load_norm(p + "self_attn.q_norm.weight", L.q_norm, c.head_dim);
+    load_norm(p + "self_attn.k_norm.weight", L.k_norm, c.head_dim);
     load_matrix({p + "self_attn.o_proj.weight"}, L.wo, c.hidden, c.q_dim(), opt.weights);
-    load({p + "post_attention_layernorm.weight"}, L.ffn_norm, size_t(c.hidden), mlp_s);
+    load_norm(p + "post_attention_layernorm.weight", L.ffn_norm, c.hidden, mlp_s);
     load_matrix({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, L.w_gate_up, 2 * c.intermediate, c.hidden, opt.weights,
                 mlp_s, up_rows);
     load_matrix({p + "mlp.down_proj.weight"}, L.w_down, c.hidden, c.intermediate, opt.weights, down_s);
@@ -238,6 +231,7 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
   m.cos_ = backend.template zeros<float>(T * size_t(half));
   m.sin_ = backend.template zeros<float>(T * size_t(half));
   for (auto* b : {&m.pos_, &m.slot_, &m.page_off_}) *b = backend.template zeros<int>(T);
+  m.run_ = backend.template zeros<int>(T + 1);
   if (!B::kHostMemory) m.logits_ = backend.template zeros<float>(T * size_t(c.vocab));
   return m;  // the checkpoint's files unmap here; the backend owns its own copies
 }

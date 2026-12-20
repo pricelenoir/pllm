@@ -1,5 +1,5 @@
-// Golden tests on the CUDA backend: the same checks, data and tolerances as the CPU (golden_checks.h).
-// UNTESTED (written without a GPU). Built only with PLLM_CUDA=ON; skips when no CUDA device is present.
+// Golden tests on the CUDA backend: the same checks and data as the CPU (golden_checks.h).
+// Built only with PLLM_CUDA=ON; skips when no CUDA device is present.
 #include "golden/golden_checks.h"
 #include "kernels/cuda/backend.h"
 
@@ -43,13 +43,19 @@ TEST_P(CudaGoldenCase, IncrementalMatchesBatched) {
 }
 TEST_P(CudaGoldenCase, AllLogitsMatchIncremental) {
   PLLM_REQUIRE_CUDA_MODEL();
-  EXPECT_LE(golden::check_all_logits_match_incremental(*model(), GetParam()), 1e-4);  // GPU: summation order may differ
+  EXPECT_LE(golden::check_all_logits_match_incremental(*model(), GetParam()), 0.0);
 }
 TEST_P(CudaGoldenCase, GreedyMatchesHF) {
   PLLM_REQUIRE_CUDA_MODEL();
   golden::check_greedy(*model(), GetParam());
 }
 INSTANTIATE_TEST_SUITE_P(Cases, CudaGoldenCase, ::testing::Values("basic", "chat"));
+
+// Longer prompts, where a near-tie may turn a greedy token: given HF's prefix, the top token must (almost) always agree.
+TEST(CudaGolden, Bf16CloseToHF) {
+  PLLM_REQUIRE_CUDA_MODEL();
+  for (const char* c : {"sys_a", "sys_b"}) EXPECT_GE(golden::measure_quant_error(*model(), c).forced_agree, 31) << c;  // of 32
+}
 
 // Continuous batching on the GPU: same scenarios as the CPU's EngineGolden tests.
 TEST(CudaGolden, BatchedLogitsMatchSingle) {
@@ -69,8 +75,19 @@ TEST(CudaGolden, DeterministicUnderLoad) {
   golden::check_deterministic_under_load(*model());
   golden::check_sampled_outputs_ignore_load(*model());
 }
+// A long prompt spans many KV pages and prefill chunks, all interleaved with other requests.
+TEST(CudaGolden, DeterministicUnderLoadLongPrompt) {
+  PLLM_REQUIRE_CUDA_MODEL();
+  golden::check_deterministic_under_load(*model(), KvFormat::kFp32, 1500);
+}
 
-// Prefix cache on the GPU: shared pages give the same logits (to tolerance) and HF's greedy tokens.
+// K/V rounded to bf16 once, when stored: half the memory, still bit-exact under load.
+TEST(CudaGolden, DeterministicUnderLoadBf16Kv) {
+  PLLM_REQUIRE_CUDA_MODEL();
+  golden::check_deterministic_under_load(*model(), KvFormat::kBf16);
+}
+
+// Prefix cache on the GPU: shared pages give the same logits and tokens as computing the whole prompt.
 TEST(CudaGolden, PrefixCache) {
   PLLM_REQUIRE_CUDA_MODEL();
   golden::check_prefix_shared_logits(*model());
@@ -79,9 +96,8 @@ TEST(CudaGolden, PrefixCache) {
   EXPECT_GE(golden::check_prefix_greedy(*model(), {.kv_tokens = 160}, {"sys_a", "sys_b", "sys_a"}, 0).counters.preemptions, 1);
 }
 
-// int8 weights on the GPU: weight-only, so it should be at least as close to HF as the CPU's W8A8 path.
-// Same bounds as Qwen3Int8.CloseToHF.
-TEST(CudaGolden, Int8CloseToHF) {
+// int8 weights on the GPU: the CPU's W8A8 arithmetic, so the same bounds as Qwen3Int8.CloseToHF.
+TEST(CudaGolden, Int8CloseToHFAndDeterministic) {
   PLLM_REQUIRE_CUDA_MODEL();
   static CudaBackend backend;
   auto loaded = Model::load(test::model_dir(), backend, {.weights = WeightFormat::kInt8});
@@ -93,11 +109,11 @@ TEST(CudaGolden, Int8CloseToHF) {
     EXPECT_TRUE(e.same_argmax) << c;
     EXPECT_GE(e.forced_agree, 28) << c;
   }
+  golden::check_deterministic_under_load(*loaded);
 }
 
-// int4 on the GPU: weight-only, so at least as close to HF as the CPU's W4A8. Same bounds as
-// Qwen3Int4.CloseToHF.
-TEST(CudaGolden, Int4CloseToHF) {
+// int4 on the GPU: the CPU's W4A8 arithmetic, so the same bounds as Qwen3Int4.CloseToHF.
+TEST(CudaGolden, Int4CloseToHFAndDeterministic) {
   PLLM_REQUIRE_CUDA_MODEL();
   static CudaBackend backend;
   auto loaded = Model::load(test::model_dir(), backend, {.weights = WeightFormat::kInt4});
@@ -109,6 +125,7 @@ TEST(CudaGolden, Int4CloseToHF) {
     EXPECT_TRUE(e.same_argmax) << c;
     EXPECT_GE(e.forced_agree, 18) << c;
   }
+  golden::check_deterministic_under_load(*loaded);
 }
 
 }  // namespace
