@@ -83,7 +83,9 @@ TEST_F(CudaOps, Bf16Matmul) {
     std::copy_n(x.begin(), k, x.end() - k);  // the first token again, as the last
     auto w = randn_bf16(size_t(rows * k));
     std::vector<float> y_cpu(size_t(n * rows));
-    cpu_.matmul(y_cpu.data(), x.data(), w.data(), n, k, rows);
+    auto cpu_w = w;
+    cpu_.prepare_bf16(cpu_w, rows, k);
+    cpu_.matmul(y_cpu.data(), x.data(), cpu_w.data(), n, k, rows);
     gpu_->prepare_bf16(w, rows, k);
     auto dx = up(x);
     auto dw = up(w);
@@ -151,7 +153,9 @@ TEST_F(CudaOps, EmbedRmsNormAddSiluMul) {
   auto table = randn_bf16(size_t(vocab * H));
   std::vector<int> tokens = {7, 0, 49};
   std::vector<float> x_cpu(size_t(n * H));
-  cpu_.embed(x_cpu.data(), table.data(), tokens.data(), n, H);
+  auto cpu_table = table;
+  cpu_.prepare_bf16(cpu_table, vocab, H);
+  cpu_.embed(x_cpu.data(), cpu_table.data(), tokens.data(), n, H);
   gpu_->prepare_bf16(table, vocab, H);
   auto dtable = up(table);
   auto dx = gpu_->zeros<float>(size_t(n * H));

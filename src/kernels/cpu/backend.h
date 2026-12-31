@@ -28,8 +28,12 @@ class CpuBackend {
   // ---- memory ----
   template <class T> Buffer<T> upload(std::vector<T>&& host) { return std::move(host); }  // no copy
   template <class T> Buffer<T> zeros(size_t n) { return Buffer<T>(n, T{}); }
-  // Weights arrive row-major. The CPU kernels read bf16 as it is, and int8/int4 in 4-row blocks interleaved 4 bytes at a time.
-  void prepare_bf16(std::vector<uint16_t>&, int, int) {}
+  // Weights arrive row-major. The CPU kernels read bf16 with 32 rows side by side, and int8/int4 in 4-row blocks interleaved 4 bytes at a time.
+  void prepare_bf16(std::vector<uint16_t>& w, int rows, int k) {
+    std::vector<uint16_t> out((size_t(rows) + 31) / 32 * 32 * size_t(k));
+    cpu::interleave_bf16(w.data(), rows, k, out.data());
+    w = std::move(out);
+  }
   void prepare_int8(std::vector<int8_t>& q8, std::vector<float>& scale, int rows, int k) {
     std::vector<int8_t> q(q8.size());
     std::vector<float> s(scale.size());

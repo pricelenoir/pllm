@@ -2,13 +2,17 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <numeric>
+#include <random>
 #include <string>
 
 #include "core/bf16.h"
@@ -180,6 +184,7 @@ void wait() {
 }  // namespace metal
 
 struct LaneMapArgs { uint64_t in, out; };
+struct ProductOrderArgs { uint64_t a, b, d, out; };
 MetalBackend::MetalBackend() {
   if (!metal::available()) {
     std::fprintf(stderr, "pllm: no Metal GPU found\n");
@@ -195,6 +200,20 @@ MetalBackend::MetalBackend() {
   launch("lane_map", LaneMapArgs{at(in.data()), at(out.data())}, size(32), size(32));
   metal::wait();
   if (!std::equal(in.data(), in.data() + 64, out.data())) fail("this GPU arranges matrix registers in another way", nil);
+  // The bf16 kernels rely on the order in which the matrix product adds: every element is a chain of 8 fused steps.
+  const size_t products = 256, n = products * 64;
+  MetalBuffer<float> a(n), b(n), d(n), sums(n);
+  std::mt19937 rng(1);
+  for (auto* v : {&a, &b, &d})
+    for (size_t i = 0; i < n; ++i) v->data()[i] = std::ldexp(float(int(rng() >> 8) - (1 << 23)), int(rng() % 12) - 28);
+  launch("product_order", ProductOrderArgs{at(a.data()), at(b.data()), at(d.data()), at(sums.data())}, size(products), size(32), true);
+  metal::wait();
+  for (size_t i = 0; i < n; ++i) {
+    const float *row = a.data() + i / 8 * 8, *column = b.data() + i / 64 * 64 + i % 8;
+    float sum = d.data()[i];
+    for (size_t c = 0; c < 8; ++c) sum = std::fma(row[c], column[c * 8], sum);
+    if (sum != sums.data()[i]) fail("this GPU's matrix product adds in another order", nil);
+  }
 }
 
 // ---- ops. The structs are those of kernels.metal, with GPU addresses for pointers. ----
@@ -229,14 +248,26 @@ void MetalBackend::head_rmsnorm(float* qkv, int n, int stride, int hq, int hk, i
 
 struct QuantizeArgs { Quantized to; uint64_t x; uint32_t groups; };
 struct MatmulArgs { uint64_t y, x, w, scale; Quantized x_int; uint32_t n, k, rows; };
+// Many tokens: as many of the largest tiles as fit, then the smallest tile that takes the rest. names: the kernels for 8, 16, ... tokens.
+static void in_tiles(MatmulArgs a, std::initializer_list<const char*> names) {
+  const size_t k = a.k, rows = a.rows, largest = size_t(4) << names.size();
+  for (size_t left = a.n; left > 0;) {
+    const size_t tile = std::min(std::bit_ceil(std::max<size_t>(left, 8)), largest), now = left < tile ? left : left / tile * tile;
+    a.n = uint32_t(now);
+    launch(names.begin()[std::countr_zero(tile) - 3], a, size((rows + 15) / 16, (now + tile - 1) / tile), size(32), true);
+    a.y += now * rows * 4;
+    a.x += now * k * 4;
+    a.x_int = {a.x_int.q + now * k * 2, a.x_int.q2 + now * k * 2, a.x_int.s + now * (k / kQuantGroup) * 8};
+    left -= now;
+  }
+}
 void MetalBackend::matmul(float* y, const float* x, const WeightView& w, int n, int k, int rows) {
-  const size_t rows32 = size_t(rows + 31) / 32, tokens = size_t(n);
+  const size_t tokens = size_t(n);
   MatmulArgs a{at(y), at(x), 0, at(w.scale), {}, uint32_t(n), uint32_t(k), uint32_t(rows)};
   if (w.format == WeightFormat::kBf16) {
     a.w = at(w.bf16);
-    if (n == 1) launch("matmul_bf16_1", a, size(rows32 * 128), size(32));
-    else launch("matmul_bf16_n", a, size(size_t(rows + 7) / 8, (tokens + 7) / 8), size(32), true);
-    return;
+    if (n == 1) return launch("matmul_bf16_1", a, size(size_t(rows + 31) / 32 * 32 * 8), size(32));  // 8 lanes per row
+    return in_tiles(a, {"matmul_bf16_8", "matmul_bf16_16"});
   }
   const size_t groups = size_t(k / kQuantGroup), values = tokens * size_t(k);
   if (q_.size() < values) {  // rounded up to a whole tile of 32 tokens, which the kernels read
@@ -251,16 +282,8 @@ void MetalBackend::matmul(float* y, const float* x, const WeightView& w, int n, 
   if (n == 1 && rows >= 4096)  // measured: slower for 1024 rows
     return launch(int8 ? "matmul_int8_1_rows" : "matmul_int4_1_rows", a, size(size_t(rows + 15) / 16), size(32), true);
   if (n == 1) return launch(int8 ? "matmul_int8_1" : "matmul_int4_1", a, size(size_t(rows + 7) / 8), size(32), true);
-  // Tiles of 32 tokens, then the smallest tile that takes the rest.
-  for (size_t left = tokens; left > 0;) {
-    const size_t tile = left <= 8 ? 8 : left <= 16 ? 16 : 32, now = left < tile ? left : left / tile * tile;
-    const char* names[2][3] = {{"matmul_int4_8", "matmul_int4_16", "matmul_int4_32"}, {"matmul_int8_8", "matmul_int8_16", "matmul_int8_32"}};
-    a.n = uint32_t(now);
-    launch(names[int8][tile / 16], a, size(size_t(rows + 15) / 16, (now + tile - 1) / tile), size(32), true);
-    a.y += now * size_t(rows) * 4;
-    a.x_int = {a.x_int.q + now * size_t(k) * 2, a.x_int.q2 + now * size_t(k) * 2, a.x_int.s + now * groups * 8};
-    left -= now;
-  }
+  if (int8) in_tiles(a, {"matmul_int8_8", "matmul_int8_16", "matmul_int8_32"});
+  else in_tiles(a, {"matmul_int4_8", "matmul_int4_16", "matmul_int4_32"});
 }
 
 void MetalBackend::rope_angles(float* cos, float* sin, const float* inv_freq, const int* pos, int n, int half) {

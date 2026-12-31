@@ -51,6 +51,8 @@ int main(int argc, char** argv) {
     const size_t nw = size_t(s.k) * size_t(s.rows);
     std::vector<uint16_t> w(nw);
     for (auto& v : w) v = uint16_t(std::bit_cast<uint32_t>(normal(rng) * 0.05f) >> 16);
+    std::vector<uint16_t> wi(size_t((s.rows + 31) / 32 * 32) * size_t(s.k));
+    cpu::interleave_bf16(w.data(), s.rows, s.k, wi.data());
     std::vector<int8_t> q(nw);
     std::vector<float> scale(nw / kQuantGroup);
     cpu::quantize_int8(w.data(), s.rows, s.k, q.data(), scale.data());
@@ -78,7 +80,7 @@ int main(int argc, char** argv) {
     for (int g = 0; g < n * s.k / kQuantGroup; ++g)
       if (rng() % 100 < 15) x_out[size_t(g * kQuantGroup + 7)] = 100.0f;
 
-    const double b = best_us([&] { cpu::matmul(y.data(), x.data(), w.data(), n, s.k, s.rows, pool); });
+    const double b = best_us([&] { cpu::matmul(y.data(), x.data(), wi.data(), n, s.k, s.rows, pool); });
     const double i8 = best_us([&] { cpu::matmul(y.data(), x.data(), q.data(), scale.data(), n, s.k, s.rows, pool); });
     const double i8o = best_us([&] { cpu::matmul(y.data(), x_out.data(), q.data(), scale.data(), n, s.k, s.rows, pool); });
     const double i4 = best_us([&] { cpu::matmul(y.data(), x.data(), q4.data(), scale4.data(), n, s.k, s.rows, pool); });

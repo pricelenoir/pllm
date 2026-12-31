@@ -20,20 +20,15 @@ namespace {
 inline float widen(float x) { return x; }
 inline float widen(uint16_t b) { return bf16_to_f32(b); }  // `shll #16` on NEON: exact
 
-// ---- matmul micro-kernel ----
-// A tile computes RB weight rows x NT tokens at once. Each 16-element step loads every weight vector once into
-// registers and reuses it for all NT tokens (and each x vector for all RB rows), so a batch of tokens needs far
-// fewer loads per fmla than separate dots.
+// ---- dot products of rows ----
+// For norms and attention scores. A tile computes RB rows (of K) x NT vectors (queries) at once. Each 16-element step loads every row's
+// vectors once into registers and reuses them for all NT, so it needs far fewer loads per fmla than separate dots.
 //
 // The summation order is written out with GCC/clang vector extensions, so the auto-vectorizer has no say in it: every
 // (row, token) dot accumulates element i into 4-wide accumulator (i / 4) % 4, then adds (a0+a1)+(a2+a3), sums
 // the 4 lanes as (0+1)+(2+3), and adds the k % 16 tail in order. The order is the same in every tile shape, so a
 // token's result doesn't depend on which tile, batch or thread computed it (batch invariance), and fp32 and bf16
-// weights holding the same values give bit-identical results. Both properties are tested.
-//
-// 4 accumulators = 4 independent fmla chains per dot, enough for decode (1 row x 1 token) to stay memory-bound with
-// one sequential weight stream per thread. Interleaving more rows would give each core several short streams, and its
-// hardware prefetcher would keep retraining.
+// rows holding the same values give bit-identical results. Both properties are tested.
 // https://gcc.gnu.org/onlinedocs/gcc/Vector-Extensions.html · https://clang.llvm.org/docs/LanguageExtensions.html#vectors-and-extended-vectors
 typedef float f4 __attribute__((vector_size(16)));
 typedef uint16_t u16x4 __attribute__((vector_size(8)));
@@ -67,7 +62,7 @@ inline f4 load4(const uint16_t* p) {  // 4 bf16 -> 4 fp32: zero-extend and shift
 }
 
 // Weight views: how the tile reads row r's 16 weights at column i (one step), and a single weight (the tail).
-// The tile's arithmetic never changes; only the load does. Plain views cover fp32 (tests) and bf16 weights.
+// The tile's arithmetic never changes; only the load does. Plain views cover fp32 and bf16 K/V.
 template <class W>
 struct PlainRows {
   const W* p;
@@ -110,43 +105,70 @@ float dot(const float* a, const float* b, int k) {
   return y;
 }
 
+// ---- bf16 matmul ----
+// One result is added up in sections of kSection columns: each is a chain of fused steps that starts from 0, and the sections are added in
+// order. Short chains keep the rounding errors small. A GPU can do several sections or 8 x 8 results at once; a CPU computes many rows at
+// once, so the weights of 32 rows are stored side by side. One token then reads its weights from memory strictly in order.
 namespace {
-template <class WV>
-void matmul_impl(float* y, const float* x, const WV& w, int n, int k, int rows, ThreadPool& pool) {
-  // Parallelize over output rows (= weight rows), ~4 claims per thread: e.g. qkv (4096 rows, 6 threads)
-  // -> 170 rows = 340 KB contiguous per claim. Long contiguous runs keep each core's hardware prefetcher
-  // streaming; short claims would restart it constantly.
-  // 4 claims per thread still leaves room to balance uneven cores.
-  // Loop order: for each pair of weight rows, sweep all n tokens, so the rows are read from DRAM once and
-  // reused from L1 for the whole batch (x, at most 64 x 12 KB, is re-read from L2 for each row pair).
-  size_t grain = std::max<size_t>(16, size_t(rows) / (size_t(pool.threads()) * 4));
-  const size_t ys = size_t(rows), xs = size_t(k);
-  pool.parallel_for(size_t(rows), grain, [&](size_t r0, size_t r1) {
-    if (n == 1) {  // decode: one row at a time = one sequential weight stream per thread
-      for (size_t r = r0; r < r1; ++r) tile<1, 1>(y + r, ys, x, xs, w.from(r), k);
-      return;
-    }
-    for (size_t r = r0; r < r1; r += 2)  // batch: 2 rows x 2 tokens per tile = 16 fmla chains
-      for (int t = 0; t < n; t += 2) {
-        float* yp = y + size_t(t) * ys + r;
-        const float* xp = x + size_t(t) * xs;
-        const auto wr = w.from(r);
-        const bool two_rows = r + 2 <= r1, two_tokens = t + 2 <= n;
-        if (two_rows && two_tokens) tile<2, 2>(yp, ys, xp, xs, wr, k);
-        else if (two_rows) tile<2, 1>(yp, ys, xp, xs, wr, k);
-        else if (two_tokens) tile<1, 2>(yp, ys, xp, xs, wr, k);
-        else tile<1, 1>(yp, ys, xp, xs, wr, k);
+constexpr int kSection = 64;
+constexpr size_t kSide = 32;  // rows side by side
+
+// 4 V rows x T tokens, of which the first `rows` rows are wanted. All V T sums of a section stay in registers.
+template <int V, int T>
+void bf16_tile(float* y, size_t ys, const float* x, size_t xs, const uint16_t* w, int k, size_t rows) {
+  f4 total[T][V] = {};
+  for (int s = 0; s < k; s += kSection) {
+    f4 sum[T][V] = {};
+    auto column = [&](int c, const auto& x_of) __attribute__((always_inline)) {
+      for (int v = 0; v < V; ++v) {
+        const f4 wv = load4(w + size_t(c) * kSide + v * 4);
+        for (int t = 0; t < T; ++t) sum[t][v] = fma4(x_of(t), wv, sum[t][v]);
       }
-  });
+    };
+    const int end = std::min(s + kSection, k);
+    int c = s;
+    for (; c + 4 <= end; c += 4) {
+      f4 xv[T];  // 4 columns: one load instead of 4
+      for (int t = 0; t < T; ++t) xv[t] = load4(x + size_t(t) * xs + size_t(c));
+      column(c, [&](int t) { return __builtin_shufflevector(xv[t], xv[t], 0, 0, 0, 0); });
+      column(c + 1, [&](int t) { return __builtin_shufflevector(xv[t], xv[t], 1, 1, 1, 1); });
+      column(c + 2, [&](int t) { return __builtin_shufflevector(xv[t], xv[t], 2, 2, 2, 2); });
+      column(c + 3, [&](int t) { return __builtin_shufflevector(xv[t], xv[t], 3, 3, 3, 3); });
+    }
+    for (; c < end; ++c) column(c, [&](int t) { return all4(x[size_t(t) * xs + size_t(c)]); });
+    for (int t = 0; t < T; ++t)
+      for (int v = 0; v < V; ++v) total[t][v] += sum[t][v];
+  }
+  for (size_t t = 0; t < size_t(T); ++t) std::memcpy(y + t * ys, total[t], std::min(size_t(V) * 4, rows) * sizeof(float));
 }
 }  // namespace
 
+void interleave_bf16(const uint16_t* w, int rows, int k, uint16_t* out) {
+  for (size_t r = 0; r < size_t(rows); ++r)
+    for (size_t c = 0; c < size_t(k); ++c) out[(r / kSide * size_t(k) + c) * kSide + r % kSide] = w[r * size_t(k) + c];
+}
+
 void matmul(float* y, const float* x, const uint16_t* w, int n, int k, int rows, ThreadPool& pool) {
-  matmul_impl(y, x, PlainRows<uint16_t>{w, size_t(k)}, n, k, rows, pool);
+  // Threads take blocks of kSide rows, ~8 times each: long runs of weights suit the hardware prefetcher, and uneven cores still balance
+  // out. A block's weights are read from memory once and then come from the cache for the other tokens.
+  const size_t ys = size_t(rows), xs = size_t(k), blocks = (ys + kSide - 1) / kSide;
+  pool.parallel_for(blocks, std::max<size_t>(1, blocks / (size_t(pool.threads()) * 8)), [&](size_t b0, size_t b1) {
+    for (size_t r0 = b0 * kSide; r0 < std::min(b1 * kSide, ys); r0 += kSide) {
+      const size_t left = std::min(kSide, ys - r0);
+      // 16 sums under way keep a core's fused steps busy. One token waits for memory anyway.
+      auto run = [&]<int V, int T>(int t) {
+        for (size_t r = 0; r < left; r += size_t(V) * 4)
+          bf16_tile<V, T>(y + size_t(t) * ys + r0 + r, ys, x + size_t(t) * xs, xs, w + r0 * xs + r, k, left - r);
+      };
+      int t = 0;
+      for (; t + 8 <= n; t += 8) run.template operator()<2, 8>(t);
+      for (; t + 4 <= n; t += 4) run.template operator()<4, 4>(t);
+      for (; t + 2 <= n; t += 2) run.template operator()<8, 2>(t);
+      if (t < n) run.template operator()<8, 1>(t);
+    }
+  });
 }
-void matmul(float* y, const float* x, const float* w, int n, int k, int rows, ThreadPool& pool) {
-  matmul_impl(y, x, PlainRows<float>{w, size_t(k)}, n, k, rows, pool);
-}
+
 namespace {
 // One activation group (64 values) -> int8 block q, scale s, and for outlier groups the residual block q2, scale s2
 // (see quantize_rows). This scalar form is the definition; the NEON form below must give the same bits (tested).
@@ -672,8 +694,8 @@ int argmax(const float* x, int n) {
 void embed(float* x, const uint16_t* table, const int* tokens, int n, int dim) {
   // HF L373: a lookup, i.e. row tokens[t] of the [V, H] embedding matrix.
   for (int t = 0; t < n; ++t) {
-    const uint16_t* e = table + size_t(tokens[t]) * size_t(dim);
-    for (int i = 0; i < dim; ++i) x[size_t(t) * size_t(dim) + size_t(i)] = bf16_to_f32(e[i]);
+    const size_t row = size_t(tokens[t]), d = size_t(dim);
+    for (size_t i = 0; i < d; ++i) x[size_t(t) * d + i] = bf16_to_f32(table[(row / kSide * d + i) * kSide + row % kSide]);
   }
 }
 

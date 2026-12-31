@@ -9,13 +9,14 @@
 namespace pllm::cpu {
 
 // y[t, r] = dot(x[t, :], w[r, :]) for t < n, r < rows.
-//   x: [n, k] fp32 activations, w: [rows, k] bf16 weights in PyTorch nn.Linear layout ([out, in]),
+//   x: [n, k] fp32 activations, w: [rows, k] bf16 weights as interleave_bf16 leaves them,
 //   y: [n, rows] fp32. With n == 1 this is a matrix-vector product (decode); n > 1 is a batch of tokens
 //   (prefill chunks and/or several requests' decode tokens).
 // Each y[t, r] is summed in one fixed order, so it doesn't depend on n or on how rows were split across
-// threads (batch invariance), and the fp32-weight overload gives bit-identical results.
+// threads (batch invariance).
 void matmul(float* y, const float* x, const uint16_t* w, int n, int k, int rows, ThreadPool& pool);
-void matmul(float* y, const float* x, const float* w, int n, int k, int rows, ThreadPool& pool);  // tests
+// PyTorch's nn.Linear layout, [rows][k] ([out, in]) -> [rows / 32, rounded up][k][32 rows]. The missing rows of the last 32 are left alone.
+void interleave_bf16(const uint16_t* w, int rows, int k, uint16_t* out);
 // int8 weights with one fp32 scale per kQuantGroup weights of a row. On the CPU the activations are quantized the
 // same way (per token, per group: "W8A8 dynamic") so every dot product runs in int8 with `sdot`; integer sums are
 // exact and groups are added in a fixed order, so results are batch-invariant.

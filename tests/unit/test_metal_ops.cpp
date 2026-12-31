@@ -70,7 +70,7 @@ TEST_F(MetalOps, Matmul) {
       auto g8 = c8;
       auto g4 = c4;
       auto gs = scale;
-      if (f == WeightFormat::kBf16) gpu_->prepare_bf16(g16, rows, k);
+      if (f == WeightFormat::kBf16) gpu_->prepare_bf16(g16, rows, k), cpu_.prepare_bf16(c16, rows, k);
       if (f == WeightFormat::kInt8) gpu_->prepare_int8(g8, gs, rows, k), cpu_.prepare_int8(c8, scale, rows, k);
       if (f == WeightFormat::kInt4) gpu_->prepare_int4(g4, gs, rows, k), cpu_.prepare_int4(c4, scale, rows, k);
       auto dx = up(x), ds = up(gs);
@@ -91,7 +91,9 @@ TEST_F(MetalOps, EmbedNormsAddSiluMul) {
   auto table = randn_bf16(size_t(vocab * H));
   const std::vector<int> tokens = {7, 0, 49};
   std::vector<float> x(size_t(n * H)), y(size_t(n * H));
-  cpu_.embed(x.data(), table.data(), tokens.data(), n, H);
+  auto cpu_table = table;
+  cpu_.prepare_bf16(cpu_table, vocab, H);
+  cpu_.embed(x.data(), cpu_table.data(), tokens.data(), n, H);
   gpu_->prepare_bf16(table, vocab, H);
   auto dtable = up(table);
   auto dx = gpu_->zeros<float>(x.size()), dy = gpu_->zeros<float>(y.size());
@@ -167,7 +169,8 @@ TEST_F(MetalOps, QuantizedByThePreviousKernel) {
 // Head norms, RoPE, the cache and attention for tokens of three sequences with shuffled pages and contexts from 1 to 1300 tokens.
 template <class T>
 void check_attention(MetalOps& t, CpuBackend& cpu, MetalBackend& gpu, std::mt19937& rng, int q_heads, int kv_heads) {
-  const std::vector<int> pos = {1298, 1299, 0, 36, 37, 38}, seq = {0, 0, 1, 2, 2, 2};
+  const std::vector<int> pos = {0, 1298, 1299, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46}, seq = {1, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+  const std::vector<int> run = {0, 1, 3, 11, 14};
   const int n = int(pos.size()), P = 16, L = 1300, per_seq = L / P + 1, rows = 3 * per_seq * P, half = d / 2;
   const int stride = (q_heads + 2 * kv_heads) * d;
   std::vector<int> pages(size_t(3 * per_seq)), off, slot;
@@ -189,7 +192,7 @@ void check_attention(MetalOps& t, CpuBackend& cpu, MetalBackend& gpu, std::mt199
   const auto qn = t.randn(d), kn = t.randn(d);
   auto dqkv = t.up(qkv), fused = t.up(qkv), dqn = t.up(qn), dkn = t.up(kn), dinv = t.up(inv_freq);
   auto dk = t.up(k), dv = t.up(v), fk = t.up(k), fv = t.up(v);
-  auto dpages = t.up(pages), dpos = t.up(pos), doff = t.up(off), dslot = t.up(slot);
+  auto dpages = t.up(pages), dpos = t.up(pos), doff = t.up(off), dslot = t.up(slot), drun = t.up(run);
   const KvLayout ckv{pos.data(), slot.data(), off.data(), pages.data(), P, L, rows};
   const KvLayout gkv{dpos.data(), dslot.data(), doff.data(), dpages.data(), P, L, rows};
 
@@ -216,6 +219,16 @@ void check_attention(MetalOps& t, CpuBackend& cpu, MetalBackend& gpu, std::mt199
   cpu.attention(ctx.data(), qkv.data(), stride, k.data(), v.data(), n, ckv, q_heads, kv_heads, d);
   gpu.attention(dctx.data(), dqkv.data(), stride, dk.data(), dv.data(), n, gkv, q_heads, kv_heads, d);
   t.expect_same(dctx, ctx, std::format("attention, {} query heads on {}", q_heads, kv_heads));
+  KvLayout runs = gkv;  // tokens of one sequence share the reads of K and V
+  runs.run = drun.data(), runs.runs = int(run.size()) - 1;
+  dctx = gpu.zeros<float>(ctx.size());
+  gpu.attention(dctx.data(), dqkv.data(), stride, dk.data(), dv.data(), n, runs, q_heads, kv_heads, d);
+  t.expect_same(dctx, ctx, std::format("attention in runs, {} query heads on {}", q_heads, kv_heads));
+  const int few = 6;  // more threads per token
+  ctx.resize(size_t(few * q_heads * d));
+  dctx = gpu.zeros<float>(ctx.size());
+  gpu.attention(dctx.data(), dqkv.data(), stride, dk.data(), dv.data(), few, gkv, q_heads, kv_heads, d);
+  t.expect_same(dctx, ctx, std::format("attention of few tokens, {} query heads on {}", q_heads, kv_heads));
 }
 TEST_F(MetalOps, AttentionFp32) {
   check_attention<float>(*this, cpu_, *gpu_, rng_, hq, hkv);

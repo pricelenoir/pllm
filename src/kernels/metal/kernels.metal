@@ -175,58 +175,94 @@ struct MatmulArgs {
   Quantized x_int;              // int8/int4
   uint n, k, rows;
 };
-// One token. Four lanes share a row: lane c has the chains 4 c .. 4 c + 3. More threads means more loads under way.
-kernel void matmul_bf16_1(constant MatmulArgs& a [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
-  const uint r = tid / 4, c = tid % 4, steps = a.k / 16;
-  device const ushort4* w = (device const ushort4*)a.w + (size_t(r / kBlock * kBlock) * steps + r % kBlock) * 4 + c;
-  device const float4* x = (device const float4*)a.x + c;
-  float4 acc = 0;
-  uint i = 0;
-  for (; i + kBatch <= steps; i += kBatch) {
-    float4 xv[kBatch];
-    ushort4 wv[kBatch];
-    for (uint b = 0; b < kBatch; ++b) xv[b] = x[(i + b) * 4], wv[b] = w[(i + b) * kBlock * 4];
-    for (uint b = 0; b < kBatch; ++b) acc = fma(xv[b], widen(wv[b]), acc);
-  }
-  for (; i < steps; ++i) acc = fma(x[i * 4], widen(w[i * kBlock * 4]), acc);
-  acc += simd_shuffle_xor(acc, ushort(1));  // (a + b) + (c + d), as in sum16
-  acc += simd_shuffle_xor(acc, ushort(2));
-  if (c == 0 && r < a.rows) a.y[r] = (acc.x + acc.y) + (acc.z + acc.w);
+// One result is added up in sections of 64 columns: each is a chain of fused steps that starts from 0, and the sections are added in order
+// (kernels/cpu/kernels.cpp). The GPU's 8 x 8 matrix product D + A * B adds column after column with fused steps, so 8 of them in a row do
+// a section. Metal doesn't document this order; the backend checks it at start-up with product_order.
+struct ProductOrderArgs { device const float* a; device const float* b; device const float* d; device float* out; };
+kernel void product_order(constant ProductOrderArgs& p [[buffer(0)]], uint i [[threadgroup_position_in_grid]]) {
+  simdgroup_float8x8 a, b, d;
+  simdgroup_load(a, p.a + i * 64, 8);
+  simdgroup_load(b, p.b + i * 64, 8);
+  simdgroup_load(d, p.d + i * 64, 8);
+  simdgroup_multiply_accumulate(d, a, b, d);
+  simdgroup_store(d, p.out + i * 64, 8);
 }
-// Many tokens: a SIMD group computes 8 rows x 8 tokens. A lane has 2 rows x 4 tokens x 4 chains; it loads one token's activations and
-// gets the other three from the lanes of its quad, which costs less than loading them.
-kernel void matmul_bf16_n(constant MatmulArgs& a [[buffer(0)]], uint2 tile [[threadgroup_position_in_grid]],
+constant uint kSection = 64;
+
+// One token: the matrix product would waste 7 of its 8 columns. P lanes share a row, each with its own section.
+kernel void matmul_bf16_1(constant MatmulArgs& a [[buffer(0)]], uint tid [[thread_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint N = 4;  // steps of 16 columns loaded together
-  const uint q = lane % 4, c = lane / 4 % 4, r0 = tile.x * 8 + q * 2, t0 = tile.y * 8 + lane / 16 * 4, steps = a.k / 16;
-  device const ushort4* w = (device const ushort4*)a.w + (size_t(r0 / kBlock * kBlock) * steps + r0 % kBlock) * 4 + c;
-  device const float4* x = (device const float4*)(a.x + size_t(min(t0 + q, a.n - 1)) * a.k) + c;
-  float4 acc[4][2];
-  UNROLL for (uint t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = 0;
-  for (uint i = 0; i < steps; i += N) {
-    ushort4 wv[N][2];
-    float4 xv[N];
-    UNROLL for (uint b = 0; b < N; ++b) {
-      wv[b][0] = w[(i + b) * kBlock * 4];
-      wv[b][1] = w[(i + b) * kBlock * 4 + 4];
-      xv[b] = x[(i + b) * 4];
-    }
-    UNROLL for (uint b = 0; b < N; ++b) {
-      const float4 all[4] = {quad_broadcast(xv[b], 0), quad_broadcast(xv[b], 1), quad_broadcast(xv[b], 2), quad_broadcast(xv[b], 3)};
-      UNROLL for (uint r = 0; r < 2; ++r) {
-        const float4 v = widen(wv[b][r]);
-        UNROLL for (uint t = 0; t < 4; ++t) acc[t][r] = fma(all[t], v, acc[t][r]);
+  constexpr uint P = 8, N = 2;  // N: steps of 4 columns loaded together
+  const uint r = tid / P, part = tid % P, sections = a.k / kSection;
+  device const ushort4* w = (device const ushort4*)a.w + (size_t(r / kBlock * kBlock) * (a.k / 16) + r % kBlock) * 4;
+  device const float4* x = (device const float4*)a.x;
+  float total = 0;
+  for (uint first = 0; first < sections; first += P) {
+    const uint section = first + part, start = min(section, sections - 1) * (kSection / 4);  // so no load depends on a condition
+    float sum = 0;
+    UNROLL for (uint from = 0; from < kSection / 4; from += N) {
+      float4 xv[N];
+      ushort4 wv[N];
+      UNROLL for (uint i = 0; i < N; ++i) {
+        const uint step = start + from + i;
+        xv[i] = x[step], wv[i] = w[step / 4 * kBlock * 4 + step % 4];
+      }
+      UNROLL for (uint i = 0; i < N; ++i) {
+        const float4 v = widen(wv[i]);
+        UNROLL for (uint e = 0; e < 4; ++e) sum = fma(xv[i][e], v[e], sum);
       }
     }
+    if (section >= sections) sum = 0;
+    UNROLL for (ushort i = 0; i < P; ++i) total += simd_shuffle(sum, ushort(lane / P * P + i));  // the sections in order
   }
-  UNROLL for (uint t = 0; t < 4; ++t)
-    UNROLL for (uint r = 0; r < 2; ++r) {
-      float4 v = acc[t][r];
-      v += simd_shuffle_xor(v, ushort(4));
-      v += simd_shuffle_xor(v, ushort(8));
-      if (c == 0 && t0 + t < a.n && r0 + r < a.rows) a.y[size_t(t0 + t) * a.rows + r0 + r] = (v.x + v.y) + (v.z + v.w);
-    }
+  if (part == 0 && r < a.rows) a.y[r] = total;
 }
+
+// Many tokens: a SIMD group computes 16 rows x 8 T tokens as (rows x columns) * (columns x tokens). A lane then holds two neighbouring
+// columns of a row of weights, and one column of two neighbouring tokens (see lane_map).
+template <uint T>
+kernel void matmul_bf16_n(constant MatmulArgs& a [[buffer(0)]], uint2 tile [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint R = 2, N = 4;  // blocks of 8 rows; steps of 8 columns loaded together
+  const uint line = lane_row(lane), col = lane_col(lane), steps = a.k / 8, r0 = tile.x * 8 * R + line, t0 = tile.y * 8 * T + col;
+  device const ushort* w = (device const ushort*)a.w + (size_t(r0 / kBlock * kBlock) * (a.k / 16) + r0 % kBlock) * 16 + col;
+  size_t from[T][2];
+  UNROLL for (uint t = 0; t < T; ++t)
+    UNROLL for (uint e = 0; e < 2; ++e) from[t][e] = size_t(min(t0 + t * 8 + e, a.n - 1)) * a.k + line;
+  simdgroup_float8x8 sum[T][R];
+  float2 total[T][R];
+  UNROLL for (uint t = 0; t < T; ++t)
+    UNROLL for (uint r = 0; r < R; ++r) sum[t][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), total[t][r] = 0;
+  for (uint s = 0; s < steps; s += N) {
+    float2 xv[N][T];
+    ushort2 wv[N][R];
+    UNROLL for (uint b = 0; b < N; ++b) {
+      UNROLL for (uint t = 0; t < T; ++t) xv[b][t] = float2(a.x[from[t][0] + (s + b) * 8], a.x[from[t][1] + (s + b) * 8]);
+      UNROLL for (uint r = 0; r < R; ++r) wv[b][r] = *(device const ushort2*)(w + ((s + b) / 2 * kBlock + r * 8) * 16 + (s + b) % 2 * 8);
+    }
+    UNROLL for (uint b = 0; b < N; ++b) {
+      simdgroup_float8x8 xm[T], wm[R];
+      UNROLL for (uint t = 0; t < T; ++t) xm[t].thread_elements()[0] = xv[b][t].x, xm[t].thread_elements()[1] = xv[b][t].y;
+      UNROLL for (uint r = 0; r < R; ++r) wm[r].thread_elements()[0] = widen(wv[b][r].x), wm[r].thread_elements()[1] = widen(wv[b][r].y);
+      UNROLL for (uint t = 0; t < T; ++t)
+        UNROLL for (uint r = 0; r < R; ++r) simdgroup_multiply_accumulate(sum[t][r], wm[r], xm[t], sum[t][r]);
+    }
+    if ((s + N) * 8 % kSection == 0)
+      UNROLL for (uint t = 0; t < T; ++t)
+        UNROLL for (uint r = 0; r < R; ++r) {
+          total[t][r] += float2(sum[t][r].thread_elements()[0], sum[t][r].thread_elements()[1]);
+          sum[t][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+  }
+  UNROLL for (uint t = 0; t < T; ++t)
+    UNROLL for (uint r = 0; r < R; ++r)
+      UNROLL for (uint e = 0; e < 2; ++e) {
+        const uint token = t0 + t * 8 + e, row = r0 + r * 8;
+        if (token < a.n && row < a.rows) a.y[size_t(token) * a.rows + row] = total[t][r][e];
+      }
+}
+template [[host_name("matmul_bf16_8")]] kernel void matmul_bf16_n<1>(constant MatmulArgs&, uint2, uint);  // the last number: tokens
+template [[host_name("matmul_bf16_16")]] kernel void matmul_bf16_n<2>(constant MatmulArgs&, uint2, uint);
 
 // ---- int8 and int4 matmul ----
 // The dot products of integers are exact in fp32 (at most 64 * 128 * 127 < 2^24), so they can be added in any order: here, with the

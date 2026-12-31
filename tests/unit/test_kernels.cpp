@@ -48,15 +48,20 @@ std::vector<uint16_t> randn_bf16(size_t n, uint32_t seed) {
   return w;
 }
 
+std::vector<uint16_t> interleaved(const std::vector<uint16_t>& w, int rows, int k) {
+  std::vector<uint16_t> out(size_t((rows + 31) / 32 * 32 * k));
+  cpu::interleave_bf16(w.data(), rows, k, out.data());
+  return out;
+}
+
 TEST(Kernels, MatmulBf16MatchesDoubleReference) {
   ThreadPool pool(4);
-  // n == 1 runs the decode tile (1 row x 1 token), n > 1 the batch tiles (2 rows x 2 tokens); odd rows and n run the
-  // 1-row and 1-token tiles, and k = 37 the k % 16 tail.
+  // One token and batches, rows that aren't a multiple of 32, and columns that aren't a multiple of 4.
   for (auto [n, k, rows] : {std::tuple{1, 1024, 4096}, {5, 1024, 1000}, {3, 37, 17}, {64, 128, 33}, {1, 37, 5}}) {
     auto x = randn(size_t(n * k), 3);
     auto w = randn_bf16(size_t(rows * k), 4);
     std::vector<float> y(size_t(n * rows));
-    cpu::matmul(y.data(), x.data(), w.data(), n, k, rows, pool);
+    cpu::matmul(y.data(), x.data(), interleaved(w, rows, k).data(), n, k, rows, pool);
     std::vector<double> ref(y.size());
     for (int t = 0; t < n; ++t)
       for (int r = 0; r < rows; ++r) {
@@ -68,30 +73,35 @@ TEST(Kernels, MatmulBf16MatchesDoubleReference) {
   }
 }
 
-// bf16 weights give bit-identical results to fp32 weights holding the same values, on both the decode (n == 1) and
-// batch (n > 1) tiles.
-TEST(Kernels, Bf16PathIsBitIdenticalToFp32Weights) {
+// The definition, bit for bit: sections of 64 columns, each a chain of fused steps from 0, added in order. Every tile shape.
+TEST(Kernels, MatmulBf16AddsInSections) {
   ThreadPool pool(4);
-  const int k = 1024 + 7, rows = 64 + 3;
-  for (int n : {1, 4, 7}) {
-    auto x = randn(size_t(n * k), 8);
-    auto w = randn_bf16(size_t(rows * k), 9);
-    std::vector<float> wf(w.size());
-    for (size_t i = 0; i < w.size(); ++i) wf[i] = bf16_to_f32(w[i]);
-    std::vector<float> y(size_t(n * rows)), yf(y.size());
-    cpu::matmul(y.data(), x.data(), w.data(), n, k, rows, pool);
-    cpu::matmul(yf.data(), x.data(), wf.data(), n, k, rows, pool);
-    for (size_t i = 0; i < y.size(); ++i) ASSERT_EQ(y[i], yf[i]) << n << " " << i;
-  }
+  for (auto [k, rows] : {std::pair{1024, 96}, {1024 + 7, 64 + 3}, {64, 41}, {3072, 8}, {37, 17}})
+    for (int n : {1, 2, 3, 4, 7, 8, 15, 64}) {
+      auto x = randn(size_t(n * k), 8);
+      auto w = randn_bf16(size_t(rows * k), 9);
+      std::vector<float> y(size_t(n * rows));
+      cpu::matmul(y.data(), x.data(), interleaved(w, rows, k).data(), n, k, rows, pool);
+      for (int t = 0; t < n; ++t)
+        for (int r = 0; r < rows; ++r) {
+          float total = 0;
+          for (int s = 0; s < k; s += 64) {
+            float sum = 0;
+            for (int i = s; i < std::min(s + 64, k); ++i) sum = std::fma(x[size_t(t * k + i)], bf16_to_f32(w[size_t(r * k + i)]), sum);
+            total += sum;
+          }
+          ASSERT_EQ(y[size_t(t * rows + r)], total) << n << "x" << k << "x" << rows << ": " << t << "," << r;
+        }
+    }
 }
 
-// Batch invariance: a token's matmul output is bit-identical whether it is computed alone, in a batch of 7 (2-token
-// tiles plus a 1-token tail), or with a different thread count (different row splits).
+// Batch invariance: a token's matmul output is bit-identical whether it is computed alone, in a batch of 7 (tiles
+// of 4, 2 and 1 tokens), or with a different thread count (different row splits).
 TEST(Kernels, MatmulIsBatchInvariant) {
   ThreadPool pool4(4), pool3(3);
   const int n = 7, k = 1024 + 5, rows = 333;
   auto x = randn(size_t(n * k), 15);
-  auto w = randn_bf16(size_t(rows * k), 16);
+  auto w = interleaved(randn_bf16(size_t(rows * k), 16), rows, k);
   std::vector<float> batch(size_t(n * rows)), batch3(batch.size()), one(static_cast<size_t>(rows));
   cpu::matmul(batch.data(), x.data(), w.data(), n, k, rows, pool4);
   cpu::matmul(batch3.data(), x.data(), w.data(), n, k, rows, pool3);
