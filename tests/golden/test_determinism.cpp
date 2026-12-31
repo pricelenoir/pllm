@@ -34,6 +34,21 @@ TEST(Determinism, UnderLoadBf16Kv) {
   golden::check_deterministic_under_load(test::cpu_model(), KvFormat::kBf16);
 }
 
+TEST(Determinism, SpeculationBf16) {
+  PLLM_REQUIRE_MODEL();
+  golden::check_speculation_changes_nothing(test::cpu_model());
+}
+
+TEST(Determinism, SpeculationInt8Bf16Kv) {
+  PLLM_REQUIRE_MODEL();
+  golden::check_speculation_changes_nothing(test::cpu_model<WeightFormat::kInt8>(), KvFormat::kBf16);
+}
+
+TEST(Determinism, SpeculationInt4) {
+  PLLM_REQUIRE_MODEL();
+  golden::check_speculation_changes_nothing(test::cpu_model<WeightFormat::kInt4>());
+}
+
 TEST(Determinism, SampledEngineOutputsIgnoreLoad) {
   PLLM_REQUIRE_MODEL();
   golden::check_sampled_outputs_ignore_load(test::cpu_model());

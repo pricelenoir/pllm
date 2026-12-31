@@ -68,8 +68,10 @@ class Qwen3 {
   // in order, writes one row of logits [vocab] to `logits` (host memory); all_logits chunks write n rows.
   // `top` (optional): also writes each row's most likely token. On a GPU, passing it with logits = nullptr leaves the
   // logits on the device: greedy decoding then copies 4 bytes per token back instead of 600 KB.
+  // `digest` (optional): also writes each row's digest (core/digest.h).
   template <class Obs>
-  void forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top = nullptr);
+  void forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top = nullptr,
+               uint64_t* digest = nullptr);
 
   // Single-sequence convenience (tests, simple callers): reserves pages, then runs the tokens in chunks of at most
   // kMaxChunk (any n is fine). If `logits` is non-null, writes the last token's logits [vocab].
@@ -131,7 +133,7 @@ class Qwen3 {
 // ------------------------------------------------------------------------------------------------
 template <class B>
 template <class Obs>
-void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top) {
+void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float* logits, Obs& obs, int* top, uint64_t* digest) {
   B& be = *be_;
   const int H = cfg_.hidden, d = cfg_.head_dim, nh = cfg_.heads, nkv = cfg_.kv_heads;
   const int q_dim = cfg_.q_dim(), kv_dim = cfg_.kv_dim(), qkv_dim = q_dim + 2 * kv_dim;
@@ -260,6 +262,7 @@ void Qwen3<B>::forward(const Chunk* chunks, int count, KvCache<B>& cache, float*
     float* out = B::kHostMemory ? logits : logits_.data();
     obs.op(Op::kLmHead, -1, [&] { be.matmul(out, tmp, lm_head(), m, H, cfg_.vocab); });
     if (top) be.argmax(top, out, m, cfg_.vocab);
+    if (digest) be.digest(digest, out, m, cfg_.vocab);
     if constexpr (!B::kHostMemory)
       if (logits) be.to_host(logits, logits_.data(), size_t(m) * size_t(cfg_.vocab));
   }

@@ -8,6 +8,8 @@
 #include <vector>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__FMA__)
+#include <immintrin.h>
 #endif
 
 #include "core/bf16.h"
@@ -18,32 +20,6 @@ namespace {
 inline float widen(float x) { return x; }
 inline float widen(uint16_t b) { return bf16_to_f32(b); }  // `shll #16` on NEON: exact
 
-// fp32 dot product (rmsnorm). Matmuls and attention scores use the explicit micro-kernel below instead.
-//
-// IEEE addition isn't associative, so by default clang must add the products strictly in order: one long dependency
-// chain, no SIMD. `fp reassociate(on)` allows reordering for this loop only (a scoped -ffast-math), and the loop pragma
-// pins the shape: 4-wide NEON vectors × 8 interleaved accumulators = 32 partial sums, i.e. 8 independent `fmla` chains
-// (enough to hide fmla's ~4-cycle latency), then LLVM's own vector reduction (`fadd.4s` tree + `faddp`).
-// Pinning the shape fixes the summation order, so it can't silently change with a compiler version's cost model.
-// https://clang.llvm.org/docs/LanguageExtensions.html#extensions-to-specify-floating-point-flags
-// https://llvm.org/docs/Vectorizers.html#pragma-loop-hint-directives
-template <class W>
-inline float dot_impl(const float* __restrict a, const W* __restrict w, int k) {
-  float s = 0;
-  {
-#if defined(__clang__)  // other compilers keep the strict order: slower, same guarantees
-#pragma clang fp reassociate(on)
-#pragma clang loop vectorize_width(4) interleave_count(8)
-#endif
-    for (int i = 0; i < k; ++i) s += a[i] * widen(w[i]);
-  }
-  return s;
-}
-}  // namespace
-
-float dot(const float* a, const float* b, int k) { return dot_impl(a, b, k); }
-
-namespace {
 // ---- matmul micro-kernel ----
 // A tile computes RB weight rows x NT tokens at once. Each 16-element step loads every weight vector once into
 // registers and reuses it for all NT tokens (and each x vector for all RB rows), so a batch of tokens needs far
@@ -63,6 +39,21 @@ typedef float f4 __attribute__((vector_size(16)));
 typedef uint16_t u16x4 __attribute__((vector_size(8)));
 typedef uint32_t u32x4 __attribute__((vector_size(16)));
 constexpr int kAcc = 4, kStep = 4 * kAcc;  // accumulators per dot, elements per step
+
+// a * b + c, rounded once. C++ lets each compiler decide whether a * b + c is rounded once or twice, so every fused operation is
+// written out and the file is compiled with -ffp-contract=off. Together with doing without the math library, whose results differ
+// between systems, this gives the same bits on every CPU.
+inline f4 fma4(f4 a, f4 b, f4 c) {
+#if defined(__ARM_NEON)
+  return vfmaq_f32(c, a, b);
+#elif defined(__FMA__)
+  return _mm_fmadd_ps(a, b, c);
+#else
+  for (int i = 0; i < 4; ++i) c[i] = std::fma(a[i], b[i], c[i]);
+  return c;
+#endif
+}
+inline f4 all4(float x) { return f4{x, x, x, x}; }
 
 inline f4 load4(const float* p) {
   f4 v;
@@ -99,18 +90,27 @@ inline void tile(float* y, size_t ys, const float* x, size_t xs, const WV& w, in
     for (int t = 0; t < NT; ++t)
       for (int a = 0; a < kAcc; ++a) {
         const f4 xv = load4(x + size_t(t) * xs + size_t(i + 4 * a));
-        for (int r = 0; r < RB; ++r) acc[r][t][a] += xv * wv[r][a];
+        for (int r = 0; r < RB; ++r) acc[r][t][a] = fma4(xv, wv[r][a], acc[r][t][a]);
       }
   }
   for (int r = 0; r < RB; ++r)
     for (int t = 0; t < NT; ++t) {
       const f4 s = (acc[r][t][0] + acc[r][t][1]) + (acc[r][t][2] + acc[r][t][3]);
       float v = (s[0] + s[1]) + (s[2] + s[3]);
-      for (int i = ks; i < k; ++i) v += x[size_t(t) * xs + size_t(i)] * w.at(size_t(r), i);
+      for (int i = ks; i < k; ++i) v = std::fma(x[size_t(t) * xs + size_t(i)], w.at(size_t(r), i), v);
       y[size_t(t) * ys + size_t(r)] = v;
     }
 }
 
+}  // namespace
+
+float dot(const float* a, const float* b, int k) {
+  float y;
+  tile<1, 1>(&y, 1, a, size_t(k), PlainRows<float>{b, size_t(k)}, k);
+  return y;
+}
+
+namespace {
 template <class WV>
 void matmul_impl(float* y, const float* x, const WV& w, int n, int k, int rows, ThreadPool& pool) {
   // Parallelize over output rows (= weight rows), ~4 claims per thread: e.g. qkv (4096 rows, 6 threads)
@@ -551,11 +551,11 @@ void quantize_int4(const uint16_t* w, int rows, int k, uint8_t* q4, float* scale
       float best_s = 0, best_err = INFINITY;
       if (m != 0)
         for (int c = 0; c <= 20; ++c) {
-          const float s = (0.5f + 0.025f * float(c)) * m / -8.0f, inv = 1.0f / s;
+          const float s = std::fma(0.025f, float(c), 0.5f) * m / -8.0f, inv = 1.0f / s;
           float err = 0;
           for (int i = 0; i < G; ++i) {
-            const float d = v[i] - std::clamp(std::nearbyint(v[i] * inv), -8.0f, 7.0f) * s;
-            err += d * d;
+            const float d = std::fma(-std::clamp(std::nearbyint(v[i] * inv), -8.0f, 7.0f), s, v[i]);
+            err = std::fma(d, d, err);
           }
           if (err < best_err) best_err = err, best_s = s;
         }
@@ -599,8 +599,8 @@ void rope(float* x, const float* cos, const float* sin, int head_dim) {
   int half = head_dim / 2;
   for (int i = 0; i < half; ++i) {
     float x1 = x[i], x2 = x[i + half];
-    x[i] = x1 * cos[i] - x2 * sin[i];
-    x[i + half] = x2 * cos[i] + x1 * sin[i];
+    x[i] = std::fma(x1, cos[i], -(x2 * sin[i]));
+    x[i + half] = std::fma(x2, cos[i], x1 * sin[i]);
   }
 }
 
@@ -614,12 +614,8 @@ inline f4 exp4(f4 y) {
   const i4 under = y < lo;
   y = std::bit_cast<f4>((std::bit_cast<i4>(y) & ~under) | (std::bit_cast<i4>(lo) & under));
   const f4 t = y * 1.44269504f, k = (t + round) - round, f = t - k;
-  f4 p = f * 1.5403530e-4f + 1.3333558e-3f;
-  p = p * f + 9.6181291e-3f;
-  p = p * f + 5.5504109e-2f;
-  p = p * f + 0.24022651f;
-  p = p * f + 0.69314718f;
-  p = p * f + 1.0f;
+  f4 p = fma4(f, all4(1.5403530e-4f), all4(1.3333558e-3f));
+  for (const float c : {9.6181291e-3f, 5.5504109e-2f, 0.24022651f, 0.69314718f, 1.0f}) p = fma4(p, f, all4(c));
   const f4 e = p * std::bit_cast<f4>((__builtin_convertvector(k, i4) + 127) << 23);
   return std::bit_cast<f4>(std::bit_cast<i4>(e) & ~under);
 }
@@ -640,7 +636,7 @@ double softmax(float* x, int n) {
     acc += e;
   }
   total += double((acc[0] + acc[1]) + (acc[2] + acc[3]));
-  for (; i < n; ++i) total += double(x[i] = std::exp(x[i] - mx));
+  for (; i < n; ++i) total += double(x[i] = exp4(all4(x[i] - mx))[0]);
   const float inv = float(1.0 / total);
   for (int j = 0; j < n; ++j) x[j] *= inv;
   return double(mx) + std::log(total);  // log sum exp(x) = max + log sum exp(x - max)
@@ -660,7 +656,7 @@ void silu_mul(float* out, const float* gate, const float* up, int n) {
     std::memcpy(out + i, &o, sizeof o);
   }
   for (; i < n; ++i) {
-    const float g = gate[i], e = std::exp(-std::abs(g)), r = 1.0f / (1.0f + e);
+    const float g = gate[i], e = exp4(all4(-std::abs(g)))[0], r = 1.0f / (1.0f + e);
     out[i] = g * (g >= 0 ? r : e * r) * up[i];
   }
 }
@@ -694,9 +690,11 @@ void head_rmsnorm(float* qkv, int n, int stride, int hq, int hk, int d, const fl
 void rope_angles(float* cos, float* sin, const float* inv_freq, const int* pos, int n, int half) {
   for (int t = 0; t < n; ++t)
     for (int i = 0; i < half; ++i) {
-      float a = float(pos[t]) * inv_freq[i];  // HF L124, in fp32
-      cos[t * half + i] = std::cos(a);
-      sin[t * half + i] = std::sin(a);
+      // In fp32 as in HF (L124). The math libraries' double results differ in their last bits at most, which rounding to fp32 hides
+      // (tested for every position), while their fp32 results differ visibly.
+      const double a = double(float(pos[t]) * inv_freq[i]);
+      cos[t * half + i] = float(std::cos(a));
+      sin[t * half + i] = float(std::sin(a));
     }
 }
 
@@ -749,16 +747,18 @@ inline void attn_softmax(float* row, int len, float scale) {
   for (int i = full; i < len; ++i) tail[i - full] = row[i] * scale;
   vmax = vmax > tail ? vmax : tail;
   const float m = std::max(std::max(vmax[0], vmax[1]), std::max(vmax[2], vmax[3]));
-  f4 acc{};
+  f4 acc[8] = {};  // 32 chains, position i in chain i % 32: a GPU adds them up with 32 threads
   for (int i = 0; i < full; i += 4) {
     const f4 e = exp4(load4(row + i) - m);
     std::memcpy(row + i, &e, sizeof e);
-    acc += e;
+    acc[i / 4 % 8] += e;
   }
   const f4 et = exp4(tail - m);
-  acc += et;
+  acc[full / 4 % 8] += et;
   for (int i = full; i < len; ++i) row[i] = et[i - full];
-  const float inv = 1.0f / ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+  float sum[8];
+  for (int i = 0; i < 8; ++i) sum[i] = (acc[i][0] + acc[i][1]) + (acc[i][2] + acc[i][3]);
+  const float inv = 1.0f / (((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7])));
   for (int i = 0; i < full; i += 4) {
     const f4 v = load4(row + i) * inv;
     std::memcpy(row + i, &v, sizeof v);
@@ -769,32 +769,42 @@ inline void attn_softmax(float* row, int len, float scale) {
 
 namespace {
 // Attention's weighted sum of V rows: out_h[j] = sum_p w_h[p] * v[p][j] for NH query heads sharing one KV head,
-// w_h = scores row h (L apart). Each output element is one fma chain over positions in order: the same in every
-// shape, so NH and C never change the bits. The walk is page by page, and all column passes of a page run while its
-// rows are in L1, with the running sums kept in `out` between pages. Running each column pass over the whole sequence
-// instead reads C-column slices of rows far apart, and ran at half the speed of the K step.
+// w_h = scores row h (L apart). Each output element is kAttnChains fma chains, added up in order; positions p .. p + 63 of a block go to
+// chain (p / 64) % 8. That order depends on positions only, so NH, C, the page size and the batch never change the bits. Several
+// chains, because with a single one a GPU's threads would have to wait for their loads one after the other.
+// Within a block the walk is page by page, and all column passes of a page run while its rows are in L1, with the running sums kept in
+// `part` between pages. Running each column pass over the whole sequence instead reads C-column slices of rows far apart, and ran at
+// half the speed of the K step.
+constexpr int kAttnChains = 8, kAttnBlock = 64, kMaxHeadDim = 256;
 template <int NH, int C, class T>
 inline void attn_v(float* out, const float* w, size_t L, const T* vh, const KvLayout& kv, int off, int len, int d) {
   const int P = kv.page_size;
-  for (int h = 0; h < NH; ++h) std::fill_n(out + size_t(h) * size_t(d), d, 0.0f);
-  for (int p0 = 0; p0 < len; p0 += P) {  // page by page: the page's rows stay in L1 across the column passes
-    const T* page = vh + size_t(kv_row(kv.pages, off, p0, P)) * size_t(d);
-    const int m = std::min(P, len - p0);
-    for (int jb = 0; jb < d; jb += C) {
-      f4 acc[NH][C / 4];  // running sums live in `out` between pages (fp32 either way: same bits)
-      for (int h = 0; h < NH; ++h)
-        for (int u = 0; u < C / 4; ++u) acc[h][u] = load4(out + size_t(h) * size_t(d) + size_t(jb + 4 * u));
-      const T* vp = page + jb;
-      for (int r = 0; r < m; ++r, vp += d) {
-        f4 v[C / 4];
-        for (int u = 0; u < C / 4; ++u) v[u] = load4(vp + 4 * u);
-        for (int h = 0; h < NH; ++h) {
-          const float wp = w[size_t(h) * L + size_t(p0 + r)];
-          for (int u = 0; u < C / 4; ++u) acc[h][u] += wp * v[u];
+  float part[size_t(NH) * kMaxHeadDim];
+  assert(d <= kMaxHeadDim);
+  std::fill_n(out, NH * d, 0.0f);
+  for (int chain = 0; chain < kAttnChains && chain * kAttnBlock < len; ++chain) {
+    std::fill_n(part, NH * d, 0.0f);
+    for (int p0 = chain * kAttnBlock, m; p0 < len; p0 += m) {
+      const T* rows = vh + size_t(kv_row(kv.pages, off, p0, P)) * size_t(d);
+      m = std::min({P - p0 % P, kAttnBlock - p0 % kAttnBlock, len - p0});  // up to the end of the page or the block
+      for (int jb = 0; jb < d; jb += C) {
+        f4 acc[NH][C / 4];  // running sums live in `part` between pages (fp32 either way: same bits)
+        for (int h = 0; h < NH; ++h)
+          for (int u = 0; u < C / 4; ++u) acc[h][u] = load4(part + h * d + jb + 4 * u);
+        const T* vp = rows + jb;
+        for (int r = 0; r < m; ++r, vp += d) {
+          f4 v[C / 4];
+          for (int u = 0; u < C / 4; ++u) v[u] = load4(vp + 4 * u);
+          for (int h = 0; h < NH; ++h) {
+            const float wp = w[size_t(h) * L + size_t(p0 + r)];
+            for (int u = 0; u < C / 4; ++u) acc[h][u] = fma4(all4(wp), v[u], acc[h][u]);
+          }
         }
+        for (int h = 0; h < NH; ++h) std::memcpy(part + h * d + jb, acc[h], sizeof acc[h]);
       }
-      for (int h = 0; h < NH; ++h) std::memcpy(out + size_t(h) * size_t(d) + size_t(jb), acc[h], sizeof acc[h]);
+      if ((p0 + m) % kAttnBlock == 0) p0 += (kAttnChains - 1) * kAttnBlock;  // the chain's next block
     }
+    add(out, part, NH * d);
   }
 }
 
@@ -815,7 +825,7 @@ void attention_impl(float* ctx, const float* qkv, int stride, const T* k_pool, c
   // better, but then two cores pull the same K/V from DRAM.
   // - scores: the matmul micro-kernel `tile`, with positions as weight rows (16 contiguous rows per page) and the
   //   heads as tokens, so every q.k dot has tile's fixed order;
-  // - context: per output element, an fma chain over positions in order (attn_v).
+  // - context: per output element, 8 fma chains over blocks of 64 positions (attn_v).
   // Each (token, head)'s arithmetic is the same whatever else is in the batch.
   assert(d % 32 == 0);
   const int group = hq / hkv, P = kv.page_size;

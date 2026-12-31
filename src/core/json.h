@@ -1,4 +1,4 @@
-// Minimal JSON DOM parser, enough for config.json, safetensors headers and tokenizer.json.
+// Minimal JSON DOM parser, enough for config.json, safetensors headers, tokenizer.json, API requests and receipts.
 #pragma once
 #include <string>
 #include <string_view>
@@ -42,6 +42,9 @@ class Json {
   std::vector<Json> arr_;
   Object obj_;
 };
+
+// `text` (UTF-8) as a JSON string, with its quotes.
+std::string json_quote(std::string_view text);
 
 // Reads a whole file into a string (used for JSON files).
 Result<std::string> read_file(const std::string& path);

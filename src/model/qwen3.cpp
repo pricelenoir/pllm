@@ -15,6 +15,9 @@
 #if PLLM_CUDA
 #include "kernels/cuda/backend.h"
 #endif
+#if PLLM_METAL
+#include "kernels/metal/backend.h"
+#endif
 
 namespace pllm {
 namespace {
@@ -213,10 +216,11 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
   }
   if (!err.empty()) return fail(err);
 
-  // RoPE inverse frequencies, HF L118: inv_freq[i] = 1 / theta^(2i/d), computed in fp32 like torch.
+  // RoPE inverse frequencies, HF L118: inv_freq[i] = 1 / theta^(2i/d), computed rounded to fp32 before the division like torch.
+  // The power is computed in double, so that every math library gives the same fp32 value.
   const int half = c.head_dim / 2;
   std::vector<float> inv_freq(static_cast<size_t>(half));
-  for (int i = 0; i < half; ++i) inv_freq[size_t(i)] = 1.0f / std::pow(c.rope_theta, float(2 * i) / float(c.head_dim));
+  for (int i = 0; i < half; ++i) inv_freq[size_t(i)] = 1.0f / float(std::pow(double(c.rope_theta), double(2 * i) / double(c.head_dim)));
   m.inv_freq_ = backend.upload(std::move(inv_freq));
 
   // Scratch for up to kMaxChunk tokens.
@@ -239,6 +243,9 @@ Result<Qwen3<B>> Qwen3<B>::load(const std::string& dir, B& backend, LoadOptions 
 template class Qwen3<CpuBackend>;
 #if PLLM_CUDA
 template class Qwen3<CudaBackend>;
+#endif
+#if PLLM_METAL
+template class Qwen3<MetalBackend>;
 #endif
 
 }  // namespace pllm

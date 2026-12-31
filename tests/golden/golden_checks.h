@@ -12,14 +12,15 @@
 #include "kernels/cpu/kernels.h"
 #include "model/qwen3.h"
 #include "runtime/engine.h"
+#include "runtime/receipt.h"
 #include "test_util.h"
 #include "trace/tracer.h"
 
 namespace pllm::golden {
 
-// The CPU computes in fp32 like the reference. The GPU rounds every bf16 matmul's activations to bf16 (8 bits of precision).
-template <class B> constexpr double kTolHidden = B::kHostMemory ? 1e-4 : 2.5e-2;  // normalized max error, every hidden state
-template <class B> constexpr double kTolLogits = B::kHostMemory ? 1e-3 : 0.25;  // absolute, logits
+// The CPU and Metal compute in fp32 like the reference. CUDA rounds every bf16 matmul's activations to bf16 (8 bits of precision).
+template <class B> constexpr double kTolHidden = std::string_view(B::kName) != "cuda" ? 1e-4 : 2.5e-2;  // normalized max error, every hidden state
+template <class B> constexpr double kTolLogits = std::string_view(B::kName) != "cuda" ? 1e-3 : 0.25;  // absolute, logits
 
 // Observer that records every probe as a dense [rows, cols] host copy, appending across forward calls (a long
 // prompt runs as several chunks). The probed pointer is backend memory, so it is copied out with
@@ -562,6 +563,93 @@ void check_sampled_outputs_ignore_load(Qwen3<B>& model) {
               B::kName, same, k.steps, k.mixed_steps, k.max_seqs_per_step, k.preemptions);
   EXPECT_GE(k.preemptions, 1);
   EXPECT_GE(k.max_seqs_per_step, 8);
+}
+
+// Speculative decoding changes no token: every prompt with and without guesses, greedy and sampled, one at a time and all
+// together in a pool that is too small (so requests with guesses are preempted too). The short prompts are repeated, so that
+// guesses are made, some right and some wrong.
+template <class B>
+void check_speculation_changes_nothing(Qwen3<B>& model, KvFormat kv = KvFormat::kFp32) {
+  std::vector<std::vector<int>> prompts;
+  for (const char* c : {"basic", "chat", "sys_a", "sys_b"}) {
+    const auto p = test::golden_i32(open_golden(c), "tokens");
+    auto& prompt = prompts.emplace_back(p);
+    if (p.size() < 48) prompt.insert(prompt.end(), p.begin(), p.end());
+  }
+  for (const float temperature : {0.0f, 0.7f}) {
+    auto options = [&](size_t i) {
+      return GenerateOptions{.max_tokens = 40, .sampling = {.temperature = temperature, .top_p = 0.95f, .seed = 50 + i}, .stop_ids = {}};
+    };
+    trace::NullTracer tracer;
+    std::vector<std::vector<int>> plain(prompts.size());
+    EngineCounters alone, together;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      std::vector<int> guessed;
+      Engine<B, trace::NullTracer> off(model, tracer, {.kv_tokens = 256, .kv = kv});
+      off.generate(prompts[i], options(i), [&](int t) { plain[i].push_back(t); return true; });
+      Engine<B, trace::NullTracer> on(model, tracer, {.kv_tokens = 256, .kv = kv, .draft = 8});
+      on.generate(prompts[i], options(i), [&](int t) { guessed.push_back(t); return true; });
+      EXPECT_EQ(guessed, plain[i]) << "prompt " << i << ", temperature " << temperature;
+      alone.drafted += on.counters().drafted, alone.accepted += on.counters().accepted;
+    }
+    Engine<B, trace::NullTracer> engine(model, tracer, {.kv_tokens = 160, .kv = kv, .draft = 8});
+    std::map<int, size_t> which;
+    std::map<int, std::vector<int>> got;
+    for (size_t i = 0; i < prompts.size(); ++i) which[engine.submit(prompts[i], options(i))] = i;
+    engine.run([&](int id, int t) { got[id].push_back(t); return true; });
+    for (auto [id, i] : which) EXPECT_EQ(got[id], plain[i]) << "prompt " << i << " in a batch, temperature " << temperature;
+    together = engine.counters();
+    std::printf("  [%s] temperature %.1f: %ld of %ld guesses right alone, %ld of %ld together (%d preemptions)\n", B::kName, temperature,
+                alone.accepted, alone.drafted, together.accepted, together.drafted, together.preemptions);
+    EXPECT_GT(alone.accepted, 0);
+    EXPECT_GT(alone.drafted, alone.accepted);
+    EXPECT_GT(together.accepted, 0);
+    EXPECT_GE(together.preemptions, 1);
+  }
+}
+
+// Greedy and sampled answers made together by `maker`, with guesses and a KV pool that is too small, verify on `checker`. A receipt with
+// one thing changed doesn't, and the difference is found where it is.
+template <class A, class B>
+void check_receipts(Qwen3<A>& maker, Qwen3<B>& checker, KvFormat kv = KvFormat::kFp32) {
+  trace::NullTracer tracer;
+  Engine<A, trace::NullTracer> engine(maker, tracer, {.kv_tokens = 240, .kv = kv, .draft = 4});
+  std::map<int, Receipt> made;
+  for (const char* c : {"basic", "chat", "sys_a", "sys_b"})
+    for (const float temperature : {0.0f, 0.8f}) {
+      Receipt r{.model = "", .backend = A::kName, .awq = "", .weights = maker.weight_format(), .lm_head = maker.lm_head_format(), .kv = kv,
+                .sampling = {.temperature = temperature, .top_p = 0.9f, .seed = 5}, .prompt = test::golden_i32(open_golden(c), "tokens"),
+                .tokens = {}, .digests = {}};
+      const int id = engine.submit(r.prompt, {.max_tokens = 40, .sampling = r.sampling, .stop_ids = {}, .digests = true});
+      made.emplace(id, std::move(r));
+    }
+  engine.run([&](int id, int token) { made.at(id).tokens.push_back(token); return true; });
+  EXPECT_GE(engine.counters().preemptions, 1);
+  EXPECT_GT(engine.counters().accepted, 0);
+  for (auto& [id, r] : made) {
+    r.digests = engine.take_stats(id).digests;
+    const auto read = Receipt::parse(r.to_json());
+    ASSERT_TRUE(read) << read.error();
+    const Verdict v = verify(checker, *read);
+    EXPECT_TRUE(v.identical) << "made on " << A::kName << ", checked on " << B::kName << ": request " << id << " differs at token " << v.same;
+    EXPECT_EQ(v.same, 40);
+  }
+
+  const Receipt& good = made.begin()->second;  // greedy
+  auto first_difference = [&](auto change) {
+    Receipt r = good;
+    change(r);
+    const Verdict v = verify(checker, r);
+    EXPECT_FALSE(v.identical);
+    return v;
+  };
+  const Verdict token = first_difference([](Receipt& r) { r.tokens[17] ^= 1; });
+  EXPECT_EQ(token.same, 17);
+  EXPECT_EQ(token.token, good.tokens[17]);
+  const Verdict logits = first_difference([](Receipt& r) { r.digests[23] ^= 1; });
+  EXPECT_EQ(logits.same, 23);
+  EXPECT_EQ(logits.token, good.tokens[23]);
+  EXPECT_EQ(first_difference([](Receipt& r) { r.prompt[0] ^= 1; }).same, 0);
 }
 
 }  // namespace pllm::golden

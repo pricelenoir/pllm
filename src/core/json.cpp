@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <format>
 
 namespace pllm {
 
@@ -179,6 +180,17 @@ Result<Json> Json::parse(std::string_view text) {
   if (!parser.parse_value(root, 0)) return pllm::fail(parser.error());
   if (!parser.at_end()) return pllm::fail("trailing data after JSON value");
   return root;
+}
+
+std::string json_quote(std::string_view text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') out += '\\', out += c;
+    else if (c == '\n') out += "\\n";
+    else if (uint8_t(c) < 0x20) out += std::format("\\u{:04x}", uint8_t(c));
+    else out += c;
+  }
+  return out += '"';
 }
 
 Result<std::string> read_file(const std::string& path) {

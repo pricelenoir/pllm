@@ -111,6 +111,7 @@ class CudaBackend {
   void silu_mul(float* act, const float* gate_up, int n, int inter);
   void add(float* y, const float* x, size_t count);
   void argmax(int* out, const float* x, int rows, int dim);  // out is host memory: waits for the GPU
+  void digest(uint64_t* out, const float* x, int rows, int dim);  // the same; core/digest.h, one per row
 
  private:
   // Reorders [rows][width] so that each of a warp's 32 lanes finds its part of a 16-row piece in consecutive elements. A row of a
@@ -135,6 +136,7 @@ class CudaBackend {
   DeviceBuffer<float> xs_;    // the int8 values' scales
   DeviceBuffer<int> tokens_;  // device copy of the token ids for embed()
   DeviceBuffer<int> top_;     // argmax()'s result before it is copied back
+  DeviceBuffer<uint64_t> sums_;  // digest()'s
 };
 
 }  // namespace pllm

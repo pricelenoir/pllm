@@ -87,6 +87,12 @@ TEST(CudaGolden, DeterministicUnderLoadBf16Kv) {
   golden::check_deterministic_under_load(*model(), KvFormat::kBf16);
 }
 
+TEST(CudaGolden, SpeculationChangesNothing) {
+  PLLM_REQUIRE_CUDA_MODEL();
+  golden::check_speculation_changes_nothing(*model(), KvFormat::kFp32);
+  golden::check_speculation_changes_nothing(*model(), KvFormat::kBf16);
+}
+
 // Prefix cache on the GPU: shared pages give the same logits and tokens as computing the whole prompt.
 TEST(CudaGolden, PrefixCache) {
   PLLM_REQUIRE_CUDA_MODEL();

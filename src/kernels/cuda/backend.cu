@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "core/digest.h"
 #include "kernels/cuda/backend.h"
 
 #define PLLM_CUDA_CHECK(expr)                                                               \
@@ -1073,6 +1074,19 @@ __global__ void argmax_kernel(int* out, const float* x, int dim) {
   if (lane == 0) out[blockIdx.x] = at;
 }
 
+// grid rows, block 256: out[row] = the row's digest (core/digest.h).
+__global__ void digest_kernel(uint64_t* out, const float* x, int dim) {
+  __shared__ uint64_t part[256];
+  const float* row = x + size_t(blockIdx.x) * dim;
+  uint64_t sum = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += digest_term(uint32_t(i), __float_as_uint(row[i]));
+  part[threadIdx.x] = sum;
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  for (unsigned t = 1; t < blockDim.x; ++t) sum += part[t];
+  out[blockIdx.x] = sum;
+}
+
 unsigned blocks_for(size_t count, unsigned block) { return unsigned((count + block - 1) / block); }
 
 }  // namespace
@@ -1242,6 +1256,13 @@ void CudaBackend::argmax(int* out, const float* x, int rows, int dim) {
   argmax_kernel<<<rows, 256>>>(top_.data(), x, dim);
   PLLM_CUDA_LAUNCHED();
   cuda::copy_to_host(out, top_.data(), size_t(rows) * sizeof(int));
+}
+
+void CudaBackend::digest(uint64_t* out, const float* x, int rows, int dim) {
+  if (sums_.size() < size_t(rows)) sums_ = DeviceBuffer<uint64_t>(size_t(rows));
+  digest_kernel<<<rows, 256>>>(sums_.data(), x, dim);
+  PLLM_CUDA_LAUNCHED();
+  cuda::copy_to_host(out, sums_.data(), size_t(rows) * sizeof(uint64_t));
 }
 
 }  // namespace pllm

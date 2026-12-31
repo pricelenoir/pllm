@@ -272,6 +272,17 @@ TEST_F(CudaOps, AttentionHeadGroups) {
   }
 }
 
+TEST_F(CudaOps, DigestEqualsTheCpus) {
+  for (const auto& [rows, dim] : {std::pair{3, 151936}, {2, 1000}}) {
+    const auto x = randn(size_t(rows * dim));
+    std::vector<uint64_t> cpu(size_t(rows), 1), gpu(size_t(rows), 2);
+    cpu_.digest(cpu.data(), x.data(), rows, dim);
+    const auto dx = up(x);
+    gpu_->digest(gpu.data(), dx.data(), rows, dim);
+    EXPECT_EQ(gpu, cpu);
+  }
+}
+
 TEST_F(CudaOps, ArgmaxTakesTheFirstOfEqualValues) {
   const int rows = 5, dim = 151936;
   auto x = randn(size_t(rows * dim));

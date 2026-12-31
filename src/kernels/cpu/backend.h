@@ -1,11 +1,14 @@
 // CPU backend for Qwen3<Backend>. Memory is ordinary host memory, and every op is a thin call into kernels.h.
 // This file is also the reference list of ops a CUDA backend must provide.
 #pragma once
+#include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <utility>
 #include <vector>
 
+#include "core/digest.h"
 #include "core/thread_pool.h"
 #include "kernels/cpu/kernels.h"
 
@@ -92,6 +95,17 @@ class CpuBackend {
   void add(float* y, const float* x, size_t count) { cpu::add(y, x, int(count)); }
   void argmax(int* out, const float* x, int rows, int dim) {
     for (int r = 0; r < rows; ++r) out[r] = cpu::argmax(x + size_t(r) * size_t(dim), dim);
+  }
+  void digest(uint64_t* out, const float* x, int rows, int dim) {  // core/digest.h, one per row
+    for (int r = 0; r < rows; ++r) {
+      std::atomic<uint64_t> total{0};
+      pool_.parallel_for(size_t(dim), 8192, [&, row = x + size_t(r) * size_t(dim)](size_t b, size_t e) {
+        uint64_t sum = 0;
+        for (size_t i = b; i < e; ++i) sum += digest_term(uint32_t(i), std::bit_cast<uint32_t>(row[i]));
+        total += sum;
+      });
+      out[r] = total;
+    }
   }
 
  private:

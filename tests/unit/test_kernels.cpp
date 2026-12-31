@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -215,14 +216,35 @@ TEST(Kernels, PagedAttentionMatchesContiguous) {
   EXPECT_EQ(ctx1, ctx);
 }
 
+// The sums run over blocks of 64 positions, which don't have to coincide with pages: the page size never changes the bits.
+TEST(Kernels, AttentionDoesNotDependOnThePageSize) {
+  ThreadPool pool(3);
+  constexpr int hq = 4, hkv = 2, d = 32, stride = (hq + 2 * hkv) * d, len = 1000, rows = 1200;
+  const auto k = randn(size_t(rows * hkv * d), 50), v = randn(k.size(), 51), qkv = randn(size_t(stride), 52);
+  std::vector<int> pages(rows);
+  std::iota(pages.begin(), pages.end(), 0);
+  const int pos = len - 1, off = 0;
+  std::vector<float> ctx[3], scratch(size_t(hq * len));
+  int i = 0;
+  for (const int P : {16, 24, 100}) {
+    ctx[i].resize(size_t(hq * d));
+    cpu::attention(ctx[i++].data(), qkv.data(), stride, k.data(), v.data(), 1, KvLayout{&pos, nullptr, &off, pages.data(), P, len, rows}, hq, hkv, d,
+                   scratch.data(), pool);
+  }
+  EXPECT_EQ(ctx[1], ctx[0]);
+  EXPECT_EQ(ctx[2], ctx[0]);
+}
+
 // Attention against a double-precision reference, with groups of 3 query heads per KV head (Qwen3-14B has 5), so the
 // work item runs one 2-head pass and one 1-head pass (attn_v<2> and attn_v<1>). Two tokens of one sequence on shuffled
 // pages of a head-major pool.
 TEST(Kernels, AttentionOddGroupMatchesReference) {
   ThreadPool pool(3);
-  constexpr int P = 16, hq = 6, hkv = 2, d = 32, group = hq / hkv, stride = (hq + 2 * hkv) * d, len = 37;
-  constexpr int rows = 4 * P;
-  const std::vector<int> pages = {3, 0, 2}, pos = {35, 36}, off = {0, 0};
+  constexpr int P = 16, hq = 6, hkv = 2, d = 32, group = hq / hkv, stride = (hq + 2 * hkv) * d, len = 1100;
+  constexpr int rows = 70 * P;
+  std::vector<int> pages(70);
+  std::iota(pages.rbegin(), pages.rend(), 0);  // in reverse
+  const std::vector<int> pos = {36, len - 1}, off = {0, 0};
   auto kp = randn(size_t(rows * hkv * d), 40), vp = randn(kp.size(), 41), qkv = randn(size_t(2 * stride), 42);
   std::vector<float> ctx(size_t(2 * hq * d)), scratch(size_t(2 * hq * len));
   cpu::attention(ctx.data(), qkv.data(), stride, kp.data(), vp.data(), 2,
@@ -568,6 +590,28 @@ TEST(Kernels, QuantizeColumnScaleEqualsPrescaledWeights) {
   cpu::quantize_int4(ws.data(), rows, k, q4b.data(), s4b.data());
   EXPECT_EQ(q4a, q4b);
   EXPECT_EQ(s4a, s4b);
+}
+
+// RoPE's angles must not depend on the system's math library. Libraries differ in the last bits of a double. That can only show after
+// rounding to fp32 if a value is that close to the middle between two fp32 numbers. None is, for any position and frequency of
+// Qwen3 (40,960 positions, head_dim 128, theta 1e6), so every library that is right to within 8 units in the last place agrees.
+TEST(Kernels, RopeAnglesDontDependOnTheMathLibrary) {
+  auto safe = [](double v) {
+    double lo = v, hi = v;
+    for (int i = 0; i < 8; ++i) lo = std::nextafter(lo, -INFINITY), hi = std::nextafter(hi, INFINITY);
+    return float(lo) == float(hi) || v == 0 || v == 1;  // exact at 0 and 1
+  };
+  int unsafe = 0;
+  for (int i = 0; i < 64; ++i) {
+    const double power = std::pow(1e6, double(2 * i) / 128.0);
+    unsafe += !safe(power);
+    const float inv_freq = 1.0f / float(power);
+    for (int pos = 0; pos < 40960; ++pos) {
+      const double a = double(float(pos) * inv_freq);
+      unsafe += !safe(std::cos(a)) + !safe(std::sin(a));
+    }
+  }
+  EXPECT_EQ(unsafe, 0);
 }
 
 }  // namespace
